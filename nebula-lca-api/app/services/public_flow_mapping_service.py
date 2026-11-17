@@ -161,14 +161,27 @@ def clear_public_flow_mapping_registry_cache() -> None:
     get_public_flow_mapping_registry.cache_clear()
 
 
-def apply_elementary_mappings_to_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
-    """Map TianGong elementary UUIDs before EF characterization."""
+def apply_elementary_mappings_to_snapshot(
+    snapshot: dict[str, Any],
+    *,
+    preserve_native_uuids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Map TianGong elementary UUIDs before EF characterization.
+
+    ``preserve_native_uuids`` lets the caller keep source flows that are already
+    characterized by the selected runtime. Flows outside that set follow the
+    validated mapping package exactly as before.
+    """
     registry = get_public_flow_mapping_registry()
+    preserved = {str(uuid) for uuid in (preserve_native_uuids or set())}
     mapped: dict[str, PublicFlowMapping] = {}
     for flow in snapshot.get("flows") or []:
         if str(flow.get("flow_type") or "") != "Elementary flow":
             continue
-        resolution = registry.resolve_elementary(str(flow.get("flow_uuid") or ""))
+        source_uuid = str(flow.get("flow_uuid") or "")
+        if source_uuid in preserved:
+            continue
+        resolution = registry.resolve_elementary(source_uuid)
         if resolution is not None:
             mapped[resolution.tiangong_flow_uuid] = resolution
     if not mapped:

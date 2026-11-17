@@ -169,6 +169,33 @@ def _run_embedded_pts_compile(payload: dict) -> dict:
     }
 
 
+def _source_elementary_flow_uuids(snapshot: dict) -> set[str]:
+    return {
+        str(flow.get("flow_uuid") or "").strip()
+        for flow in (snapshot.get("flows") or [])
+        if str(flow.get("flow_type") or "") == "Elementary flow"
+        and str(flow.get("flow_uuid") or "").strip()
+    }
+
+
+def _runtime_covered_elementary_uuids(snapshot: dict) -> set[str]:
+    """Return source elementary UUIDs already characterized by the active runtime.
+
+    Reuses the solver's in-process runtime cache so the flow index is parsed once
+    per runtime directory instead of once per calculation.
+    """
+    source_uuids = _source_elementary_flow_uuids(snapshot)
+    if not source_uuids:
+        return set()
+    _ensure_embedded_solver_core()
+    runtime_cache = importlib.import_module("app.core.ef31_runtime_cache")
+    covered: set[str] = set()
+    for ef_dir in _resolve_embedded_ef31_dirs():
+        source, _ = runtime_cache.GLOBAL_EF31_RUNTIME_CACHE._get_source(str(ef_dir))
+        covered.update(source.flow_uuid_to_index.keys())
+    return source_uuids & covered
+
+
 def run_tiangong_lcia(
     graph: HybridGraph,
     *,
@@ -181,7 +208,15 @@ def run_tiangong_lcia(
         flow_type_by_uuid=flow_type_by_uuid,
         flow_source_by_uuid=flow_source_by_uuid,
     )
-    elementary_mapping_trace = apply_elementary_mappings_to_snapshot(snapshot)
+    # The embedded runtime characterizes flows by their own UUIDs. Do not map a
+    # source flow that the selected runtime already covers into another database.
+    preserve_native_uuids = (
+        _runtime_covered_elementary_uuids(snapshot) if settings.desktop_mode else None
+    )
+    elementary_mapping_trace = apply_elementary_mappings_to_snapshot(
+        snapshot,
+        preserve_native_uuids=preserve_native_uuids,
+    )
     payload = json.dumps(
         {"snapshot": snapshot, "lcia_methods": lcia_methods or ["EF v3.1"]},
         ensure_ascii=False,
