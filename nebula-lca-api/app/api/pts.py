@@ -7,12 +7,13 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..models import ModelVersion, PtsCompileArtifact, PtsDefinition, PtsExternalArtifact, PtsResource
+from ..models import Model, ModelVersion, PtsCompileArtifact, PtsDefinition, PtsExternalArtifact, PtsResource
 from ..schemas import (
     HybridGraph,
     PtsCompileHistoryResponse,
@@ -347,6 +348,324 @@ def _project_pts_publish_response(
 
 _pts_base_router = APIRouter(tags=["pts"])
 _pts_api_router = APIRouter(tags=["api-pts"])
+
+
+# -- Published PTS catalog --------------------------------------------------
+
+def _published_pts_payload(artifact: PtsExternalArtifact) -> dict:
+    return dict(artifact.artifact_json or {}) if isinstance(artifact.artifact_json, dict) else {}
+
+
+def _published_pts_is_listable(artifact: PtsExternalArtifact) -> bool:
+    payload = _published_pts_payload(artifact)
+    virtual_processes = payload.get("virtual_processes")
+    published_version = artifact.published_version
+    return bool(
+        payload.get("ok") is True
+        and isinstance(virtual_processes, list)
+        and len(virtual_processes) > 0
+        and published_version is not None
+        and int(published_version) >= 1
+    )
+
+
+def _published_pts_product_rows(payload: dict) -> list[dict]:
+    frontend_ports = payload.get("frontend_ports")
+    if not isinstance(frontend_ports, dict):
+        try:
+            frontend_ports = _build_frontend_ports_from_external_payload(payload)
+        except Exception:
+            boundary = payload.get("external_boundary")
+            external_outputs = boundary.get("outputs") if isinstance(boundary, dict) else []
+            return [dict(row) for row in (external_outputs or []) if isinstance(row, dict)]
+    rows = frontend_ports.get("outputs")
+    return [dict(row) for row in (rows if isinstance(rows, list) else []) if isinstance(row, dict)]
+
+
+_PUBLISHED_PTS_IDENTIFIER_PATTERN = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+def _published_pts_business_label(row: dict, *, index: int) -> tuple[str, str | None]:
+    flow_uuid = str(row.get("flowUuid") or row.get("flow_uuid") or "").strip()
+    candidates = (
+        row.get("product_name"),
+        row.get("display_name"),
+        row.get("name"),
+        row.get("flow_name_en"),
+    )
+    for candidate in candidates:
+        label = str(candidate or "").strip()
+        if not label or "::" in label:
+            continue
+        if label == flow_uuid or (flow_uuid and flow_uuid in label):
+            continue
+        if _PUBLISHED_PTS_IDENTIFIER_PATTERN.fullmatch(label):
+            continue
+        return label, None
+    name_en = str(row.get("product_name_en") or row.get("flow_name_en") or "").strip() or None
+    return f"Product {index}", name_en
+
+
+def _published_pts_products(payload: dict) -> list[dict]:
+    products: list[dict] = []
+    for index, row in enumerate(_published_pts_product_rows(payload), start=1):
+        flow_uuid = str(row.get("flowUuid") or row.get("flow_uuid") or "").strip()
+        name, name_en = _published_pts_business_label(row, index=index)
+        products.append(
+            {
+                "name": name,
+                "name_en": name_en or str(row.get("flow_name_en") or "").strip() or None,
+                "flow_uuid": flow_uuid,
+                "unit": str(row.get("unit") or ""),
+                "unit_group": str(row.get("unitGroup") or row.get("unit_group") or ""),
+                "source_process_uuid": str(
+                    row.get("sourceProcessUuid") or row.get("source_process_uuid") or ""
+                ),
+                "source_process_name": str(
+                    row.get("sourceProcessName") or row.get("source_process_name") or ""
+                ),
+                "source_node_id": str(row.get("sourceNodeId") or row.get("source_node_id") or ""),
+                "source_port_id": str(row.get("sourcePortId") or row.get("source_port_id") or ""),
+                "product_key": str(row.get("product_key") or ""),
+            }
+        )
+    return products
+
+
+def _published_pts_source(
+    *,
+    artifact: PtsExternalArtifact,
+    payload: dict,
+    project_names: dict[str, str],
+    version_numbers: dict[str, int],
+) -> dict:
+    raw_source = payload.get("source") if isinstance(payload.get("source"), dict) else {}
+    source_project_id = str(raw_source.get("project_id") or artifact.project_id or "").strip()
+    source_model_version_id = str(raw_source.get("model_version_id") or "").strip() or None
+    source_version_raw = raw_source.get("model_version_number")
+    try:
+        source_version = int(source_version_raw) if source_version_raw is not None else None
+    except (TypeError, ValueError):
+        source_version = None
+    if source_version is None and source_model_version_id:
+        source_version = version_numbers.get(source_model_version_id)
+    # Legacy in-project publications have no source record.  Keep their actual
+    # project identity but never invent a saved-version number.
+    return {
+        "project_id": source_project_id,
+        "project_name": project_names.get(source_project_id, ""),
+        "model_version_id": source_model_version_id,
+        "source_version": source_version,
+    }
+
+
+def _published_pts_catalog_item(
+    *,
+    artifact: PtsExternalArtifact,
+    resource_names: dict[str, str],
+    project_names: dict[str, str],
+    version_numbers: dict[str, int],
+) -> dict:
+    payload = _published_pts_payload(artifact)
+    products = _published_pts_products(payload)
+    source = _published_pts_source(
+        artifact=artifact,
+        payload=payload,
+        project_names=project_names,
+        version_numbers=version_numbers,
+    )
+    business_name = str(resource_names.get(str(artifact.pts_uuid)) or "").strip()
+    if not business_name or "::" in business_name:
+        business_name = products[0]["name"] if products else source["project_name"] or "PTS"
+    return {
+        "artifact_id": str(artifact.id),
+        "pts_uuid": str(artifact.pts_uuid),
+        "name": business_name,
+        "published_version": int(artifact.published_version or 0),
+        "source_project_id": source["project_id"],
+        "source_project_name": source["project_name"],
+        "source_model_version_id": source["model_version_id"],
+        "source_version": source["source_version"],
+        "product_count": len(products),
+        "products": products,
+    }
+
+
+def _published_pts_search_text(item: dict) -> str:
+    parts = [
+        str(item.get("name") or ""),
+        str(item.get("source_project_id") or ""),
+        str(item.get("source_project_name") or ""),
+        f"v{item.get('published_version')}",
+    ]
+    for product in item.get("products") or []:
+        if not isinstance(product, dict):
+            continue
+        parts.extend(
+            [
+                str(product.get("name") or ""),
+                str(product.get("name_en") or ""),
+                str(product.get("flow_uuid") or ""),
+                str(product.get("source_process_name") or ""),
+            ]
+        )
+    return " ".join(parts).casefold()
+
+
+def _published_pts_project_names(db: Session, project_ids: set[str]) -> dict[str, str]:
+    if not project_ids:
+        return {}
+    rows = db.query(Model).filter(Model.id.in_(sorted(project_ids))).all()
+    return {str(row.id): str(row.name or "") for row in rows}
+
+
+def _published_pts_version_numbers(db: Session, version_ids: set[str]) -> dict[str, int]:
+    if not version_ids:
+        return {}
+    rows = db.query(ModelVersion).filter(ModelVersion.id.in_(sorted(version_ids))).all()
+    return {str(row.id): int(row.version) for row in rows if row.version is not None}
+
+
+@_pts_api_router.get("/api/published-pts")
+def list_published_pts(
+    search: str | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=12, ge=1, le=50),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Read-only catalog of exact published PTS artifacts.
+
+    Only successful publications with a non-empty external product manifest are
+    listed.  The response never contains an internal graph or definition.
+    """
+
+    artifacts = (
+        db.query(PtsExternalArtifact)
+        .order_by(
+            PtsExternalArtifact.updated_at.desc(),
+            PtsExternalArtifact.created_at.desc(),
+            PtsExternalArtifact.id.desc(),
+        )
+        .all()
+    )
+    listable = [row for row in artifacts if _published_pts_is_listable(row)]
+
+    payloads = {str(row.id): _published_pts_payload(row) for row in listable}
+    project_ids = {str(row.project_id or "") for row in listable if str(row.project_id or "").strip()}
+    for payload in payloads.values():
+        raw_source = payload.get("source") if isinstance(payload.get("source"), dict) else {}
+        source_project_id = str(raw_source.get("project_id") or "").strip()
+        if source_project_id:
+            project_ids.add(source_project_id)
+    version_ids = {
+        str((payload.get("source") or {}).get("model_version_id") or "").strip()
+        for payload in payloads.values()
+        if isinstance(payload.get("source"), dict)
+        and str((payload.get("source") or {}).get("model_version_id") or "").strip()
+    }
+    project_names = _published_pts_project_names(db, project_ids)
+    version_numbers = _published_pts_version_numbers(db, version_ids)
+
+    pts_uuids = {str(row.pts_uuid) for row in listable}
+    resource_rows = (
+        db.query(PtsResource).filter(PtsResource.pts_uuid.in_(sorted(pts_uuids))).all()
+        if pts_uuids
+        else []
+    )
+    resource_names = {str(row.pts_uuid): str(row.name or "") for row in resource_rows}
+
+    items = [
+        _published_pts_catalog_item(
+            artifact=row,
+            resource_names=resource_names,
+            project_names=project_names,
+            version_numbers=version_numbers,
+        )
+        for row in listable
+    ]
+    normalized_search = str(search or "").strip().casefold()
+    if normalized_search:
+        items = [item for item in items if normalized_search in _published_pts_search_text(item)]
+
+    total = len(items)
+    start = (page - 1) * page_size
+    return {
+        "items": items[start : start + page_size],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+@_pts_api_router.get("/api/published-pts/{artifact_id}/shell")
+def get_published_pts_shell(artifact_id: str, db: Session = Depends(get_db)) -> dict:
+    """Return the boundary projection for one exact published artifact.
+
+    ``artifact_id`` is the only accepted identity.  ``latest`` / ``active`` are
+    never substituted.  This endpoint is read-only and never re-homes the
+    source resource into the consumer project.
+    """
+
+    resolved_artifact_id = str(artifact_id or "").strip()
+    artifact = (
+        db.query(PtsExternalArtifact).filter(PtsExternalArtifact.id == resolved_artifact_id).first()
+        if resolved_artifact_id
+        else None
+    )
+    if artifact is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": "PUBLISHED_PTS_ARTIFACT_NOT_FOUND",
+                "message": f"Published PTS artifact {resolved_artifact_id or artifact_id} was not found",
+            },
+        )
+    payload = _published_pts_payload(artifact)
+    if not _published_pts_is_listable(artifact):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "PUBLISHED_PTS_ARTIFACT_NOT_AVAILABLE",
+                "message": "Published PTS artifact has no successful product manifest",
+            },
+        )
+
+    resource = db.query(PtsResource).filter(PtsResource.pts_uuid == artifact.pts_uuid).first()
+    if resource is None:
+        # A transient projection needs name/shell defaults only; it is never
+        # added to the session or persisted.
+        resource = PtsResource(
+            project_id=str(artifact.project_id),
+            pts_uuid=str(artifact.pts_uuid),
+            pts_node_id=str(artifact.pts_node_id),
+            shell_node_json={},
+        )
+    shell_node = _build_pts_shell_snapshot_from_external(row=resource, external=artifact)
+
+    project_names = _published_pts_project_names(
+        db, {str(artifact.project_id or ""), str((payload.get("source") or {}).get("project_id") or "")}
+    )
+    raw_source = payload.get("source") if isinstance(payload.get("source"), dict) else {}
+    version_ids = {str(raw_source.get("model_version_id") or "").strip()}
+    version_numbers = _published_pts_version_numbers(db, {item for item in version_ids if item})
+    source = _published_pts_source(
+        artifact=artifact,
+        payload=payload,
+        project_names=project_names,
+        version_numbers=version_numbers,
+    )
+    return {
+        "artifact_id": str(artifact.id),
+        "pts_uuid": str(artifact.pts_uuid),
+        "published_version": int(artifact.published_version or 0),
+        "source": source,
+        "shell_node": shell_node,
+    }
+
+
+# -- PTS routes -------------------------------------------------------------
 
 @_pts_base_router.post("/pts/validate", response_model=PtsValidateResponse)
 def validate_pts(payload: PtsValidateRequest) -> PtsValidateResponse:
