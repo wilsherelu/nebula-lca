@@ -1,6 +1,11 @@
 import { getApiBase } from "./apiBase";
 import nebulaLogoUrl from "./assets/nebula-logo.png";
 import {
+  assessCalculationCoverage,
+  classifyRunEndpointFailure,
+  formatCalculationCoverageNotice,
+} from "./services/calculationPresentation";
+import {
   findClimateChangeIndicatorIndex,
   formatRunIssue,
   formatRunWarningBanner,
@@ -4085,14 +4090,13 @@ export default function App() {
           break;
         }
         const text = await response.text();
-        lastErrorText = text || `${response.status}`;
-        const lower = lastErrorText.toLowerCase();
-        if (lower.includes("pts_published_artifact_not_found") || lower.includes("published external artifact not found")) {
+        const failure = classifyRunEndpointFailure(response.status, text);
+        lastErrorText = failure.message;
+        if (failure.ptsPublicationMissing) {
           throw new Error("PTS 尚未发布可运行版本。请先在 PTS 编辑界面执行“发布”，再回主图运行。");
         }
-        const shouldContinue = response.status === 404 || lower.includes("not found");
-        if (!shouldContinue) {
-          throw new Error(lastErrorText);
+        if (!failure.tryNextEndpoint) {
+          throw new Error(failure.message);
         }
       }
       if (!payload) {
@@ -5166,6 +5170,16 @@ export default function App() {
     return Array.isArray(issues) ? issues : [];
   }, [lastRun]);
 
+  const calculationCoverage = useMemo(
+    () => assessCalculationCoverage(lastRun?.summary, lastRun?.lci_result),
+    [lastRun],
+  );
+  const characterizationIncomplete = !calculationCoverage.characterizationComplete;
+  const calculationCoverageNotice = useMemo(
+    () => formatCalculationCoverageNotice(calculationCoverage, uiLanguage),
+    [calculationCoverage, uiLanguage],
+  );
+
   const warningBannerText = useMemo(() => {
     return formatRunWarningBanner(runIssues, uiLanguage);
   }, [runIssues, uiLanguage]);
@@ -6056,7 +6070,11 @@ export default function App() {
                 </button>
               </div>
             </div>
-            {warningBannerText && <div className="run-analysis-warning-banner">{warningBannerText}</div>}
+            {calculationCoverageNotice ? (
+              <div className="run-analysis-warning-banner">{calculationCoverageNotice}</div>
+            ) : (
+              warningBannerText && <div className="run-analysis-warning-banner">{warningBannerText}</div>
+            )}
             <div className="run-analysis-summary">
               <div className="run-analysis-summary-card">
                 <span className="run-analysis-summary-label">{uiLanguage === "zh" ? "LCIA 方法" : "LCIA Method"}</span>
@@ -6095,17 +6113,23 @@ export default function App() {
                     : uiLanguage === "zh" ? "指标数 / 查看产品" : "Indicators / Viewed Product"}
                 </span>
                 <strong className="run-analysis-summary-value">
-                  {runUsesEf31CfpView && selectedProductClimateTotal !== null
-                    ? `${selectedProductClimateTotal.toExponential(3)} ${targetProductClimateUnitLabel || ""}`.trim()
-                    : runUsesEf31CfpView
-                      ? "-"
-                      : indicatorRows.length}
+                  {runUsesEf31CfpView && characterizationIncomplete
+                    ? "—"
+                    : runUsesEf31CfpView && selectedProductClimateTotal !== null
+                      ? `${selectedProductClimateTotal.toExponential(3)} ${targetProductClimateUnitLabel || ""}`.trim()
+                      : runUsesEf31CfpView
+                        ? "-"
+                        : indicatorRows.length}
                 </strong>
                 <span
                   className="run-analysis-summary-meta"
-                  title={targetProductSummaryLabel}
+                  title={characterizationIncomplete ? undefined : targetProductSummaryLabel}
                 >
-                  {targetProductSummaryLabel}
+                  {characterizationIncomplete
+                    ? uiLanguage === "zh"
+                      ? "缺少表征因子，结果不完整"
+                      : "Missing characterization factors; results incomplete"
+                    : targetProductSummaryLabel}
                 </span>
               </button>
             </div>
@@ -6196,7 +6220,9 @@ export default function App() {
                                     <span className="run-analysis-product-name">{row.productName}</span>
                                   </div>
                                 </td>
-                                <td className={`numeric ${row.value === 0 ? "run-analysis-value--zero" : ""}`}>{row.value.toExponential(3)}</td>
+                                <td className={`numeric ${!characterizationIncomplete && row.value === 0 ? "run-analysis-value--zero" : ""}`}>
+                                  {characterizationIncomplete ? "—" : row.value.toExponential(3)}
+                                </td>
                                 <td className="run-analysis-unit-cell">{row.unitLabel}</td>
                                 <td>
                                   <div className="run-analysis-row-actions">
@@ -6303,8 +6329,8 @@ export default function App() {
                               <span className="run-analysis-indicator-cell">{row.name}</span>
                             </td>
                             <td className="run-analysis-unit-cell">{row.unit || "-"}</td>
-                            <td className={`numeric ${row.selectedValue === 0 ? "run-analysis-value--zero" : ""}`}>
-                              {row.selectedValue.toExponential(3)}
+                            <td className={`numeric ${!characterizationIncomplete && row.selectedValue === 0 ? "run-analysis-value--zero" : ""}`}>
+                              {characterizationIncomplete ? "—" : row.selectedValue.toExponential(3)}
                             </td>
                           </tr>
                         ),
