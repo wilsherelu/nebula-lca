@@ -36,6 +36,7 @@ import {
   validateNebulaOneReturnOrigin,
   type EditorHandoffCandidate,
 } from "./services/editorHandoff";
+import { resolvePtsResultPort } from "./services/ptsProductResults";
 import { useLcaGraphStore } from "./store/lcaGraphStore";
 
 type ModelCreateResponse = {
@@ -944,6 +945,7 @@ export const normalizeGraphPayload = (graph: LcaGraphPayload): LcaGraphPayload =
         ).trim();
         const sourceProcessUuid = String(raw.source_process_uuid ?? raw.sourceProcessUuid ?? "").trim();
         const sourceNodeId = String(raw.source_node_id ?? raw.sourceNodeId ?? "").trim();
+        const sourcePortId = String(raw.source_port_id ?? raw.sourcePortId ?? "").trim();
         const portKey = String(raw.port_key ?? raw.portKey ?? "").trim();
         const productKey = String(raw.product_key ?? raw.productKey ?? "").trim();
         const flowUuid = String(raw.flow_uuid ?? raw.flowUuid ?? port.flowUuid ?? "").trim();
@@ -980,6 +982,7 @@ export const normalizeGraphPayload = (graph: LcaGraphPayload): LcaGraphPayload =
           sourceProcessUuid: sourceProcessUuid || port.sourceProcessUuid,
           nestedSourceProcessName: nestedSourceProcessName || port.nestedSourceProcessName,
           sourceNodeId: sourceNodeId || port.sourceNodeId,
+          sourcePortId: sourcePortId || port.sourcePortId,
           name: resolvedName || baseName,
           displayNameEn: displayNameEn || port.displayNameEn,
           sourceProcessName: sourceProcessName || port.sourceProcessName,
@@ -1147,12 +1150,13 @@ const normalizePortIdMap = (raw: unknown): Record<string, string> => {
 const parsePtsSyntheticProductProcessUuid = (
   rawProcessUuid: string,
 ): { ptsUuid: string; flowUuid: string } | null => {
-  const match = /^([^:]+)::product::([^:]+?)(?:::(.+))?$/.exec(String(rawProcessUuid ?? "").trim());
-  if (!match) {
+  const cleaned = String(rawProcessUuid ?? "").trim().replace(/::dup\d+$/i, "");
+  const parts = cleaned.split("::").map((part) => part.trim());
+  if (parts.length < 3 || parts[1] !== "product") {
     return null;
   }
-  const ptsUuid = String(match[1] ?? "").trim();
-  const flowUuid = String(match[2] ?? "").trim();
+  const ptsUuid = String(parts[0] ?? "").trim();
+  const flowUuid = String(parts[parts.length - 1] ?? "").trim();
   if (!ptsUuid || !flowUuid) {
     return null;
   }
@@ -5210,8 +5214,7 @@ export default function App() {
       string,
       {
         processName: string;
-        outputsByFlow: Map<string, FlowPort[]>;
-        outputsByPortId: Map<string, FlowPort>;
+        outputs: FlowPort[];
       }
     >();
     const rootNodes = canvases.root?.nodes ?? [];
@@ -5223,29 +5226,10 @@ export default function App() {
       if (!ptsUuid) {
         return;
       }
-      const outputsByFlow = new Map<string, FlowPort[]>();
-      const outputsByPortId = new Map<string, FlowPort>();
-      (node.data.outputs ?? []).forEach((port) => {
-        const flowUuid = String(port.flowUuid ?? "").trim();
-        if (!flowUuid) {
-          return;
-        }
-        const portId = String(port.id ?? "").trim();
-        if (portId && !outputsByPortId.has(portId)) {
-          outputsByPortId.set(portId, port);
-        }
-        const legacyPortId = String(port.legacyPortId ?? "").trim();
-        if (legacyPortId && !outputsByPortId.has(legacyPortId)) {
-          outputsByPortId.set(legacyPortId, port);
-        }
-        const list = outputsByFlow.get(flowUuid) ?? [];
-        list.push(port);
-        outputsByFlow.set(flowUuid, list);
-      });
+      const outputs = (node.data.outputs ?? []).filter((port) => String(port.flowUuid ?? "").trim());
       map.set(ptsUuid, {
         processName: node.data.name,
-        outputsByFlow,
-        outputsByPortId,
+        outputs,
       });
     });
     return map;
@@ -5260,29 +5244,18 @@ export default function App() {
         return;
       }
       (node.data.outputs ?? []).forEach((port) => {
-        const portId = String(port.id ?? "").trim();
-        if (!portId) {
-          const legacyPortId = String(port.legacyPortId ?? "").trim();
-          if (!legacyPortId) {
+        const addKey = (portId: string) => {
+          if (!portId) {
             return;
           }
-          const legacyKey = `${processUuid}::${legacyPortId}`;
-          if (!map.has(legacyKey)) {
-            map.set(legacyKey, port);
+          const key = `${processUuid}::${portId}`;
+          if (!map.has(key)) {
+            map.set(key, port);
           }
-          return;
-        }
-        const key = `${processUuid}::${portId}`;
-        if (!map.has(key)) {
-          map.set(key, port);
-        }
-        const legacyPortId = String(port.legacyPortId ?? "").trim();
-        if (legacyPortId) {
-          const legacyKey = `${processUuid}::${legacyPortId}`;
-          if (!map.has(legacyKey)) {
-            map.set(legacyKey, port);
-          }
-        }
+        };
+        addKey(String(port.id ?? "").trim());
+        addKey(String(port.legacyPortId ?? "").trim());
+        addKey(String(port.sourcePortId ?? "").trim());
       });
     });
     return map;
@@ -5348,7 +5321,6 @@ export default function App() {
     if (!Array.isArray(rowsRaw)) {
       return [] as ProductResultRow[];
     }
-    const ptsFlowOccurrence = new Map<string, number>();
     return rowsRaw.map((item, idx) => {
       const obj = typeof item === "object" && item !== null ? (item as Record<string, unknown>) : {};
       const productKey = String(obj.product_key ?? `product_${idx}`);
@@ -5375,12 +5347,7 @@ export default function App() {
         if (ptsContext) {
           ptsProcessName = ptsContext.processName || "";
           processName = ptsContext.processName || processName || parsedPtsProduct.ptsUuid;
-          const matchedPortById = productPortId ? ptsContext.outputsByPortId.get(productPortId) : undefined;
-          const occurrenceKey = `${parsedPtsProduct.ptsUuid}::${productFlowUuid}`;
-          const occurrenceIndex = ptsFlowOccurrence.get(occurrenceKey) ?? 0;
-          ptsFlowOccurrence.set(occurrenceKey, occurrenceIndex + 1);
-          const candidatePorts = ptsContext.outputsByFlow.get(productFlowUuid) ?? [];
-          const matchedPort = matchedPortById ?? candidatePorts[occurrenceIndex] ?? candidatePorts[0];
+          const matchedPort = resolvePtsResultPort(obj, ptsContext.outputs);
           if (matchedPort) {
             const sourceProcessName = String(matchedPort.sourceProcessName ?? "").trim();
             const matchedPortBaseName =
@@ -5426,7 +5393,7 @@ export default function App() {
         (rootProductPortsByFlowUuid.get(productFlowKey)?.length === 1
           ? rootProductPortsByFlowUuid.get(productFlowKey)?.[0]
           : undefined);
-      if (matchedRootPort) {
+      if (matchedRootPort && !parsedPtsProduct) {
         const rootProductName =
           uiLanguage === "en"
             ? String(matchedRootPort.flowNameEn ?? "").trim() || String(matchedRootPort.name ?? "").trim()
@@ -5440,7 +5407,7 @@ export default function App() {
       const switchSnapshot = (unitMapSwitch ?? matchedRootPort?.unitGroupSwitch ?? null) as Record<string, unknown> | null;
       return {
         productKey,
-        viewKey: productPortId || productKey,
+        viewKey: productKey,
         matchKey: buildProjectTargetMatchKey(processUuid, productFlowKey),
         processUuid,
         rawProcessUuid,

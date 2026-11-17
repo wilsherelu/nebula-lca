@@ -83,6 +83,7 @@ export type FlowPort = {
   sourceProcessName?: string;
   nestedSourceProcessName?: string;
   sourceNodeId?: string;
+  sourcePortId?: string;
   unit: string;
   unitGroup?: string;
   amount: number;
