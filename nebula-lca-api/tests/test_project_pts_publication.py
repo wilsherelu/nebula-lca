@@ -457,6 +457,62 @@ def test_publish_product_manifest_and_real_solver_inventories(client):
         db.close()
 
 
+@pytest.mark.parametrize("electricity_demand", [0.5, 2.0])
+def test_connected_project_inventory_matches_independent_boundary_oracle(client, electricity_demand):
+    """One kg diesel needs q kWh: CO2=.5+.2q, external gas=.1q.
+
+    This checks actual upstream propagation, not isolated product emissions.
+    The alternate electricity producer must not enter the selected supply path.
+    """
+    db = _db_module.SessionLocal()
+    try:
+        _seed_catalog(db)
+        graph = _source_graph()
+        graph["nodes"][0]["inputs"] = [
+            _input_port("in-electricity", ELECTRICITY, "electricity", "kWh", "Units of energy", electricity_demand)
+        ]
+        graph["exchanges"] = [dict(
+            id="electricity-to-diesel", fromNode="node-electricity", toNode="node-diesel",
+            sourceHandle="out:out-electricity", targetHandle="in:in-electricity",
+            flowUuid=ELECTRICITY, flowName="electricity", quantityMode="single",
+            amount=electricity_demand, unit="kWh", type="technosphere",
+        )]
+        project_id = _create_project(db, "Connected production")
+        version = _store_version(db, project_id, graph)
+        response = _publish(client, project_id, version.id)
+        assert response.status_code == 200, response.text
+        artifact = db.query(PtsExternalArtifact).filter(
+            PtsExternalArtifact.id == response.json()["published_artifact_id"]
+        ).one().artifact_json
+        diesel = _vps_by_flow_and_node(artifact)[(DIESEL, "node-diesel")]
+        co2 = sum(row["amount"] for row in diesel["elementary_flows"] if row["flowUuid"] == CO2_FOSSIL)
+        gas = sum(row["amount"] for row in diesel["technosphere_inputs"] if row["flowUuid"] == NATURAL_GAS)
+        assert co2 == pytest.approx(0.5 + 0.2 * electricity_demand, rel=1e-12)
+        assert gas == pytest.approx(0.1 * electricity_demand, rel=1e-12)
+        assert not any(row["flowUuid"] == ELECTRICITY for row in diesel["technosphere_inputs"])
+    finally:
+        db.close()
+
+
+def test_publication_storage_failure_leaves_no_partial_records(client, monkeypatch):
+    import app.api.pts as routes
+    db = _db_module.SessionLocal()
+    try:
+        _seed_catalog(db)
+        project_id = _create_project(db, "Atomic publication")
+        version = _store_version(db, project_id, _source_graph())
+        def fail_resource(**kwargs):
+            raise RuntimeError("injected resource persistence failure")
+        monkeypatch.setattr(routes, "_upsert_pts_resource_from_definition", fail_resource)
+        with pytest.raises(RuntimeError, match="injected resource persistence failure"):
+            _publish(client, project_id, version.id)
+        db.expire_all()
+        for model in (PtsDefinition, PtsCompileArtifact, PtsExternalArtifact, PtsResource):
+            assert db.query(model).count() == 0, f"partial {model.__name__} survived failed publication"
+    finally:
+        db.close()
+
+
 def test_publish_set_active_false_does_not_activate(client):
     db = _db_module.SessionLocal()
     try:
@@ -525,6 +581,27 @@ def test_publish_no_products_and_compile_failure_leave_no_records(client):
         db.close()
 
 
+def test_exact_publication_binding_rejects_missing_or_conflicting_artifact(client):
+    db = _db_module.SessionLocal()
+    try:
+        _seed_catalog(db)
+        project_id = _create_project(db, "Project A")
+        version = _store_version(db, project_id, _source_graph())
+        response = _publish(client, project_id, version.id)
+        assert response.status_code == 200, response.text
+        published = response.json()
+        lookup = dict(db=db, project_id=project_id, pts_uuid=published["pts_uuid"])
+        assert _pr._load_pts_active_external_artifact(
+            **lookup, artifact_id="missing-artifact", published_version=published["published_version"]
+        ) is None
+        assert _pr._load_pts_active_external_artifact(
+            **lookup, artifact_id=published["published_artifact_id"],
+            published_version=published["published_version"] + 1,
+        ) is None
+    finally:
+        db.close()
+
+
 def test_tampered_source_version_is_rejected_and_old_publication_is_kept(client):
     db = _db_module.SessionLocal()
     try:
@@ -560,8 +637,12 @@ def test_tampered_source_version_is_rejected_and_old_publication_is_kept(client)
         assert int(rows[0].published_version) == payload["published_version"]
         assert rows[0].artifact_json["source"] == payload["source"]
 
-        # Keep the tampered graph around so the linter sees it was actually used.
-        assert tampered_normalized["nodes"][0]["emissions"][0]["amount"] == pytest.approx(0.9)
+        # HybridGraph normalizes emissions into directional biosphere ports.
+        tampered_emission = next(
+            port for port in tampered_normalized["nodes"][0]["outputs"]
+            if port["flowUuid"] == CO2_FOSSIL and port["type"] == "biosphere"
+        )
+        assert tampered_emission["amount"] == pytest.approx(0.9)
     finally:
         db.close()
 

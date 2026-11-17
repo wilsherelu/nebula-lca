@@ -578,9 +578,12 @@ def _load_pts_active_external_artifact(
         if row is not None:
             if str(row.pts_uuid or "") != str(pts_uuid or ""):
                 return None
+            if published_version is not None and row.published_version != int(published_version):
+                return None
             return row
-        if published_version is None:
-            return None
+        # An explicit immutable artifact identity must never fall back to a
+        # different artifact that merely shares its numeric version.
+        return None
 
     if published_version is not None:
         row = (
@@ -1437,6 +1440,7 @@ def upsert_pts_compile_artifact(
     force_recompile: bool,
     compile_result: dict | None = None,
     graph: HybridGraph | None = None,
+    commit: bool = True,
 ) -> tuple[PtsCompileArtifact, bool]:
     if compile_result is None:
         if graph is None:
@@ -1503,7 +1507,10 @@ def upsert_pts_compile_artifact(
         resource.compiled_graph_hash = graph_hash
         resource.latest_compile_version = int(cached.compile_version or 0) or resource.latest_compile_version
 
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     db.refresh(cached)
     return cached, False
 
@@ -1560,7 +1567,7 @@ def extract_pts_definition(*, graph: HybridGraph, pts_node_id: str, graph_hash: 
         "pts_graph": pts_graph,
     }
 
-def upsert_pts_definition(*, db: Session, project_id: str, definition: dict) -> PtsDefinition:
+def upsert_pts_definition(*, db: Session, project_id: str, definition: dict, commit: bool = True) -> PtsDefinition:
     pts_uuid = str(definition["pts_uuid"])
     row = (
         db.query(PtsDefinition)
@@ -1589,7 +1596,10 @@ def upsert_pts_definition(*, db: Session, project_id: str, definition: dict) -> 
         row.ports_policy_json = dict(definition.get("ports_policy", {}))
         row.latest_graph_hash = str(definition.get("latest_graph_hash") or "")
         row.definition_json = dict(definition)
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     db.refresh(row)
     return row
 
@@ -2717,6 +2727,7 @@ def upsert_pts_external_artifact(
     source_compile_id: str | None = None,
     source_compile_version: int | None = None,
     set_active: bool = True,
+    commit: bool = True,
 ) -> PtsExternalArtifact:
     row = (
         db.query(PtsExternalArtifact)
@@ -2759,7 +2770,10 @@ def upsert_pts_external_artifact(
         if set_active:
             resource.active_published_version = int(row.published_version or 0) or resource.active_published_version
         resource.published_at = datetime.utcnow()
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     db.refresh(row)
     return row
 

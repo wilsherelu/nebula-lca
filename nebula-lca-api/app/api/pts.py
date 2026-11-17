@@ -1030,11 +1030,13 @@ def publish_project_version_as_pts(
     _assert_published_product_coverage(built_graph=built_graph_model, external_payload=external_payload)
 
     definition_row = upsert_pts_definition(
+        commit=False,
         db=db,
         project_id=resolved_project_id,
         definition=definition,
     )
     compile_row, _ = upsert_pts_compile_artifact(
+        commit=False,
         db=db,
         project_id=resolved_project_id,
         pts_node_id=pts_node_id,
@@ -1042,6 +1044,7 @@ def publish_project_version_as_pts(
         compile_result=compile_result,
     )
     published_row = upsert_pts_external_artifact(
+        commit=False,
         db=db,
         project_id=resolved_project_id,
         pts_uuid=pts_uuid,
