@@ -474,6 +474,7 @@ def list_project_versions(
     return [
         ModelCreateResponse(
             project_id=model.id,
+            model_version_id=str(v.id),
             version=v.version,
             created_at=v.created_at,
             graph_hash=_resolve_model_version_graph_hash(v, assign_if_missing=False),

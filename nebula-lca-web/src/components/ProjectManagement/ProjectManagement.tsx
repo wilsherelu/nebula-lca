@@ -5,6 +5,7 @@ import Ef31ImportJobPanel from "../Ef31ImportJobPanel";
 import { ExternalPlatformAccounts } from "../ExternalPlatformAccounts";
 import { FlowAllocationPropertiesModal, type FlowAllocationProperty } from "../FlowAllocationPropertiesModal";
 import { TidasLocationCascade, normalizeTidasLocationValue } from "../TidasLocationCascade";
+import { ProjectPtsPublishDialog } from "./ProjectPtsPublishDialog";
 import { useTianGongFlowRefresh } from "../../services/tiangongFlowRefresh";
 import { downloadNativeProjectBundle, restoreNativeProjectBundle } from "../../services/nativeProjectBundle";
 
@@ -1566,6 +1567,7 @@ export function ProjectManagement(props: Props) {
   const [tidasImportKind, setTidasImportKind] = useState<TidasImportKind>("models");
   const [tidasExportOpen, setTidasExportOpen] = useState(false);
   const [exportTargetProject, setExportTargetProject] = useState<{ projectId: string; projectName: string; latestVersion: number | null } | null>(null);
+  const [ptsPublishTarget, setPtsPublishTarget] = useState<{ projectId: string; projectName: string } | null>(null);
   const [exportPreviewBusy, setExportPreviewBusy] = useState(false);
   const [exportPreview, setExportPreview] = useState<TidasExportPreviewResponse | null>(null);
   const [exportBusy, setExportBusy] = useState(false);
@@ -2520,6 +2522,13 @@ export function ProjectManagement(props: Props) {
                           <button type="button" className="pm-link-btn primary" onClick={() => onOpenProject(row.projectId)}>
                             {zh ? "打开" : "Open"}
                           </button>
+                          <button
+                            type="button"
+                            className="pm-link-btn"
+                            onClick={() => setPtsPublishTarget({ projectId: row.projectId, projectName: row.projectName })}
+                          >
+                            {zh ? "发布为 PTS" : "Publish as PTS"}
+                          </button>
                           <button type="button" className="pm-link-btn" onClick={() => void openTidasExport(row.projectId, row.projectName, row.latestVersion)} disabled={!row.latestVersion}>
                             {zh ? "TIDAS" : "TIDAS"}
                           </button>
@@ -2580,6 +2589,13 @@ export function ProjectManagement(props: Props) {
                               <div className="pm-row-actions">
                                 <button type="button" className="pm-link-btn primary" onClick={() => onOpenProject(row.projectId)}>
                                   {zh ? "打开" : "Open"}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="pm-link-btn"
+                                  onClick={() => setPtsPublishTarget({ projectId: row.projectId, projectName: row.projectName })}
+                                >
+                                  {zh ? "发布为 PTS" : "Publish as PTS"}
                                 </button>
                                 <button type="button" className="pm-link-btn" onClick={() => void openTidasExport(row.projectId, row.projectName, row.latestVersion)} disabled={!row.latestVersion}>
                                   {zh ? "TIDAS" : "TIDAS"}
@@ -2931,6 +2947,22 @@ export function ProjectManagement(props: Props) {
         uiLanguage={uiLanguage}
         onClose={() => setEf31ImportOpen(false)}
       />
+      {ptsPublishTarget && (
+        <ProjectPtsPublishDialog
+          key={ptsPublishTarget.projectId}
+          projectId={ptsPublishTarget.projectId}
+          projectName={ptsPublishTarget.projectName}
+          uiLanguage={uiLanguage}
+          onClose={() => setPtsPublishTarget(null)}
+          onPublished={(result, sourceVersion) => {
+            onStatus?.(
+              zh
+                ? `已发布 PTS，来源版本 v${sourceVersion}，发布版本 v${result.published_version}`
+                : `PTS published from version v${sourceVersion} as published version v${result.published_version}`,
+            );
+          }}
+        />
+      )}
     </div>
   );
 }

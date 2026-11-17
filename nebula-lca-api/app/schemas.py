@@ -351,6 +351,7 @@ class ModelCreateRequest(BaseModel):
 
 class ModelCreateResponse(BaseModel):
     project_id: str
+    model_version_id: str | None = None
     version: int
     created_at: datetime
     created_new_version: bool = True

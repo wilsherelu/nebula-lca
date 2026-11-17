@@ -1,0 +1,154 @@
+.pts-publish-dialog {
+  width: min(480px, calc(100vw - 24px));
+  max-height: min(82dvh, 640px);
+  display: flex;
+  flex-direction: column;
+}
+
+.pts-publish-dialog:focus {
+  outline: none;
+}
+
+.pts-publish-dialog .pm-modal-head {
+  flex: 0 0 auto;
+}
+
+.pts-publish-head-text {
+  min-width: 0;
+}
+
+.pts-publish-head-text h3 {
+  margin: 0;
+  color: #244b5d;
+  font-size: 16px;
+  line-height: 24px;
+}
+
+.pts-publish-project-name {
+  min-width: 0;
+  overflow: hidden;
+  color: #55707f;
+  font-size: 13px;
+  line-height: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pts-publish-body {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  overflow-y: auto;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+.pts-publish-note {
+  margin: 0;
+  color: #496675;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.pts-publish-field {
+  display: grid;
+  gap: 6px;
+  color: #496675;
+  font-size: 12px;
+}
+
+.pts-publish-field select {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid #ccd9e2;
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: #fff;
+  color: #27495a;
+  font-size: 14px;
+}
+
+.pts-publish-status {
+  margin: 0;
+  color: #496675;
+  font-size: 13px;
+}
+
+.pts-publish-load-error p,
+.pts-publish-error {
+  margin: 0;
+  color: #b33a2e;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.pts-publish-load-error {
+  display: grid;
+  gap: 6px;
+  justify-items: start;
+}
+
+.pts-publish-success {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid #bfe4c9;
+  border-radius: 8px;
+  background: #eefaf1;
+  color: #1f6b34;
+  font-size: 14px;
+  line-height: 22px;
+}
+
+.pts-publish-source-details {
+  color: #496675;
+  font-size: 12px;
+}
+
+.pts-publish-source-details summary {
+  cursor: pointer;
+  color: #287094;
+  font-weight: 700;
+}
+
+.pts-publish-source-details dl {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0 0;
+}
+
+.pts-publish-source-details dl > div {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: 8px;
+}
+
+.pts-publish-source-details dt {
+  color: #6a838f;
+}
+
+.pts-publish-source-details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: #27495a;
+}
+
+.pts-publish-actions {
+  flex: 0 0 auto;
+  padding: 12px 14px 14px;
+  border-top: 1px solid #e5edf2;
+  background: #fff;
+}
+
+@media (max-width: 480px) {
+  .pts-publish-dialog {
+    max-height: calc(100dvh - 40px);
+  }
+
+  .pts-publish-body {
+    padding: 12px;
+  }
+
+  .pts-publish-actions {
+    padding: 10px 12px 12px;
+  }
+}
