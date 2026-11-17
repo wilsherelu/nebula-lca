@@ -5,11 +5,14 @@ Extracted from ``app.main`` for Stage 6C.
 
 from __future__ import annotations
 
+import copy
+import json
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..models import PtsCompileArtifact, PtsDefinition, PtsExternalArtifact, PtsResource
+from ..models import ModelVersion, PtsCompileArtifact, PtsDefinition, PtsExternalArtifact, PtsResource
 from ..schemas import (
     HybridGraph,
     PtsCompileHistoryResponse,
@@ -31,13 +34,29 @@ from ..schemas import (
     PtsValidateResponse,
     PtsPublishedHistoryResponse,
     PtsVersionItem,
+    ProjectPtsPublishRequest,
+    ProjectPtsPublishResponse,
     normalize_same_flow_uuid_opposite_direction_ports,
 )
 from ..services import pts_compile_service as _pcs
 from ..services import pts_resources as _pr
-from ..pts_compile import compile_pts
+from ..services.graph_contract import (
+    _normalize_graph_json_for_storage,
+    is_graph_non_empty,
+    normalize_graph_product_flags,
+    validate_graph_contract,
+)
+from ..services.graph_storage import (
+    compute_graph_hash_from_slim_graph,
+    slim_graph_for_storage,
+)
+from ..services.project_pts_publication import (
+    ProjectPtsGraphError,
+    _graph_sha256 as _publication_graph_sha256,
+    build_project_version_pts_graph,
+)
+from ..pts_compile import compile_pts, compute_pts_graph_hash
 from ..pts_validate import validate_pts_compile
-from ..services.graph_contract import is_graph_non_empty, normalize_graph_product_flags, validate_graph_contract
 
 _apply_pts_resource_policy_override = _pr._apply_pts_resource_policy_override
 _build_compile_graph_from_pts_resource = _pr._build_compile_graph_from_pts_resource
@@ -123,6 +142,206 @@ def _pts_artifact_summary(artifact: dict) -> tuple[dict, list[dict]]:
         },
         virtual_processes,
     )
+
+# -- Project version publication helpers ------------------------------------
+
+
+def _project_pts_error_detail(raw: str, *, default_code: str, default_message: str) -> dict:
+    code = default_code
+    message = default_message or raw
+    evidence: object = {}
+    if "|" in raw:
+        parts = raw.split("|", 2)
+        code = parts[0] or code
+        message = parts[1] or message
+        if len(parts) == 3:
+            try:
+                parsed = json.loads(parts[2])
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict) and "evidence" in parsed:
+                evidence = parsed.get("evidence")
+    return {"code": code, "message": message, "evidence": evidence}
+
+
+def _raise_project_pts_graph_http(exc: Exception, *, default_code: str) -> None:
+    raw = str(exc)
+    raise HTTPException(
+        status_code=422,
+        detail=_project_pts_error_detail(
+            raw,
+            default_code=default_code,
+            default_message=raw,
+        ),
+    ) from exc
+
+
+def _raise_project_pts_compile_http(exc: ValueError, pts_node_id: str) -> None:
+    raw = str(exc)
+    detail = _project_pts_error_detail(
+        raw,
+        default_code="PROJECT_PTS_COMPILE_FAILED",
+        default_message=raw,
+    )
+    evidence = detail.get("evidence")
+    if not isinstance(evidence, list):
+        evidence = []
+    evidence = [*evidence, {"pts_node_id": pts_node_id}]
+    detail["evidence"] = evidence
+    raise HTTPException(status_code=422, detail=detail) from exc
+
+
+def _force_project_pts_publication_policy(definition: dict) -> None:
+    """Expose every boundary port so the publication never silently drops one.
+
+    Product outputs and unresolved technosphere inputs are the G/B boundary of
+    a whole frozen project version; the consumer decides which to wire.
+    """
+
+    policy = definition.get("ports_policy")
+    if not isinstance(policy, dict):
+        policy = {}
+        definition["ports_policy"] = policy
+    for key in ("inputs", "outputs"):
+        rows = policy.get(key)
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if not str(row.get("flow_uuid") or row.get("flowUuid") or "").strip():
+                continue
+            row["internal_exposed"] = True
+            row["external_visible"] = True
+            row["show_on_node"] = True
+
+
+def _expand_nested_pts_for_project_publication(
+    *,
+    db: Session,
+    project_id: str,
+    graph: HybridGraph,
+) -> tuple[HybridGraph, bool]:
+    """Replace nested published PTS shells with their frozen virtual processes.
+
+    The exact ``pts_published_artifact_id`` / ``pts_published_version`` binding
+    stored in the frozen version is honored, so expansion cannot drift to the
+    nested publication's current active version.
+    """
+
+    if not any(_pr.is_pts_runtime_shell_node(node) for node in graph.nodes):
+        return graph, False
+
+    try:
+        compile_rows = _pr._load_published_compile_rows_for_graph(
+            db=db,
+            project_id=project_id,
+            graph=graph,
+            graph_hash=None,
+        )
+    except HTTPException as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "PROJECT_PTS_NESTED_PTS_EXPANSION_FAILED",
+                "message": "Source version contains PTS nodes whose frozen publication could not be resolved",
+                "evidence": [exc.detail],
+            },
+        ) from exc
+
+    failed_rows = [row for row in compile_rows if not row.ok]
+    if failed_rows:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "PROJECT_PTS_NESTED_PTS_EXPANSION_FAILED",
+                "message": "Source version contains PTS nodes with invalid frozen publications",
+                "evidence": [
+                    {"pts_node_id": str(row.pts_node_id), "errors": list(row.errors_json or [])}
+                    for row in failed_rows
+                ],
+            },
+        )
+
+    flattened = _pr.build_flattened_graph_for_run_pts(graph=graph, compile_rows=compile_rows)
+    remaining = [node for node in flattened.nodes if _pr.is_pts_runtime_shell_node(node)]
+    if remaining:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "PROJECT_PTS_NESTED_PTS_EXPANSION_FAILED",
+                "message": "Nested PTS nodes could not be fully expanded",
+                "evidence": [
+                    {"node_id": str(node.id), "pts_uuid": str(node.pts_uuid or "")}
+                    for node in remaining
+                ],
+            },
+        )
+    return flattened, True
+
+
+def _assert_published_product_coverage(*, built_graph: HybridGraph, external_payload: dict) -> None:
+    """Every exact internal product must survive into the published manifest."""
+
+    expected = {
+        (
+            str(port.source_node_id or ""),
+            str(port.source_port_id or ""),
+            str(port.flowUuid or ""),
+        )
+        for node in built_graph.nodes
+        if node.node_kind == "pts_module"
+        for port in node.outputs
+        if bool(port.isProduct)
+    }
+    boundary = external_payload.get("external_boundary")
+    outputs = boundary.get("outputs") if isinstance(boundary, dict) else None
+    actual = {
+        (
+            str(row.get("sourceNodeId") or row.get("source_node_id") or ""),
+            str(row.get("sourcePortId") or row.get("source_port_id") or ""),
+            str(row.get("flowUuid") or ""),
+        )
+        for row in (outputs if isinstance(outputs, list) else [])
+        if isinstance(row, dict)
+    }
+    missing = sorted(expected - actual)
+    if missing:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "PROJECT_PTS_PRODUCT_MANIFEST_INCOMPLETE",
+                "message": "One or more internal products were not present in the compiled publication boundary",
+                "evidence": [
+                    {"source_node_id": node_id, "source_port_id": port_id, "flow_uuid": flow_uuid}
+                    for node_id, port_id, flow_uuid in missing
+                ],
+            },
+        )
+
+
+def _project_pts_publish_response(
+    *,
+    project_id: str,
+    pts_uuid: str,
+    pts_node_id: str,
+    published_row: PtsExternalArtifact,
+    graph_hash: str,
+    set_active: bool,
+    source: dict,
+) -> ProjectPtsPublishResponse:
+    return ProjectPtsPublishResponse(
+        project_id=project_id,
+        pts_uuid=pts_uuid,
+        pts_node_id=pts_node_id,
+        published_artifact_id=str(published_row.id),
+        published_version=int(published_row.published_version or 0),
+        graph_hash=graph_hash,
+        set_active=set_active,
+        published_at=published_row.updated_at or published_row.created_at,
+        source=dict(source),
+    )
+
 
 # -- Routers ----------------------------------------------------------------
 
@@ -565,6 +784,303 @@ def publish_pts_artifact(pts_uuid: str, payload: PtsPublishRequest, db: Session 
         published_at=published_row.updated_at or published_row.created_at,
         external_preview=external_payload,
         warnings=publish_warnings,
+    )
+
+
+@_pts_api_router.post(
+    "/api/projects/{project_id}/versions/{model_version_id}/publish-pts",
+    response_model=ProjectPtsPublishResponse,
+)
+def publish_project_version_as_pts(
+    project_id: str,
+    model_version_id: str,
+    payload: ProjectPtsPublishRequest | None = None,
+    db: Session = Depends(get_db),
+) -> ProjectPtsPublishResponse:
+    """Publish one exact frozen ``ModelVersion`` as a reusable PTS.
+
+    The source graph always comes from the version row; the client can only
+    choose whether the resulting publication becomes active.
+    """
+
+    set_active = True if payload is None else bool(payload.set_active)
+    resolved_project_id = str(project_id or "").strip()
+    resolved_version_id = str(model_version_id or "").strip()
+    if not resolved_project_id or not resolved_version_id:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "MODEL_VERSION_NOT_FOUND", "message": "Model version was not found"},
+        )
+
+    version = db.query(ModelVersion).filter(ModelVersion.id == resolved_version_id).first()
+    if version is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": "MODEL_VERSION_NOT_FOUND",
+                "message": f"Model version {resolved_version_id} was not found",
+            },
+        )
+    if str(version.model_id or "") != resolved_project_id:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "MODEL_VERSION_PROJECT_MISMATCH",
+                "message": "Model version does not belong to the requested project",
+                "evidence": [
+                    {
+                        "project_id": resolved_project_id,
+                        "model_version_id": resolved_version_id,
+                        "model_version_project_id": str(version.model_id or ""),
+                    }
+                ],
+            },
+        )
+
+    stored_graph = version.hybrid_graph_json if isinstance(version.hybrid_graph_json, dict) else {}
+    if not stored_graph or not is_graph_non_empty(stored_graph):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "PROJECT_PTS_GRAPH_EMPTY",
+                "message": "Model version contains no graph to publish",
+            },
+        )
+
+    try:
+        normalized_graph = _normalize_graph_json_for_storage(copy.deepcopy(stored_graph))
+        current_graph_hash = compute_graph_hash_from_slim_graph(slim_graph_for_storage(normalized_graph))
+        source_graph_model = HybridGraph.model_validate(normalized_graph)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "PROJECT_PTS_GRAPH_INVALID",
+                "message": f"Model version graph is invalid: {exc}",
+            },
+        ) from exc
+
+    stored_graph_hash = str(version.graph_hash or "").strip()
+    if stored_graph_hash and current_graph_hash != stored_graph_hash:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "PROJECT_PTS_SOURCE_VERSION_TAMPERED",
+                "message": "Frozen model version graph no longer matches its recorded graph hash",
+                "evidence": [
+                    {
+                        "project_id": resolved_project_id,
+                        "model_version_id": resolved_version_id,
+                        "recorded_graph_hash": stored_graph_hash,
+                        "current_graph_hash": current_graph_hash,
+                    }
+                ],
+            },
+        )
+
+    shell_graph, nested_pts_expanded = _expand_nested_pts_for_project_publication(
+        db=db,
+        project_id=resolved_project_id,
+        graph=source_graph_model,
+    )
+    build_input = (
+        shell_graph.model_dump(mode="python") if nested_pts_expanded else normalized_graph
+    )
+    version_graph_sha256 = _publication_graph_sha256(normalized_graph)
+
+    try:
+        built = build_project_version_pts_graph(
+            project_id=resolved_project_id,
+            model_version_id=resolved_version_id,
+            graph=build_input,
+        )
+    except ProjectPtsGraphError as exc:
+        _raise_project_pts_graph_http(exc, default_code="PROJECT_PTS_GRAPH_INVALID")
+
+    pts_uuid = str(built["pts_uuid"])
+    pts_node_id = str(built["pts_node_id"])
+    source = dict(built["source"])
+    source["version_graph_sha256"] = version_graph_sha256
+    source["nested_pts_expanded"] = bool(nested_pts_expanded)
+    source["model_version_number"] = int(version.version or 0)
+
+    try:
+        built_graph_model = HybridGraph.model_validate(built["graph"])
+        pts_graph_hash = compute_pts_graph_hash(built_graph_model, pts_node_id)
+    except ValueError as exc:
+        _raise_project_pts_graph_http(exc, default_code="PROJECT_PTS_GRAPH_INVALID")
+
+    existing = (
+        db.query(PtsExternalArtifact)
+        .filter(
+            PtsExternalArtifact.project_id == resolved_project_id,
+            PtsExternalArtifact.pts_uuid == pts_uuid,
+        )
+        .order_by(PtsExternalArtifact.published_version.desc())
+        .first()
+    )
+    if existing is not None:
+        existing_artifact = existing.artifact_json if isinstance(existing.artifact_json, dict) else {}
+        existing_source = (
+            existing_artifact.get("source") if isinstance(existing_artifact.get("source"), dict) else {}
+        )
+        same_source = (
+            str(existing_source.get("project_id") or "") == resolved_project_id
+            and str(existing_source.get("model_version_id") or "") == resolved_version_id
+            and str(existing_source.get("graph_sha256") or "") == str(source.get("graph_sha256") or "")
+            and str(existing_source.get("version_graph_sha256") or "") == version_graph_sha256
+        )
+        if not same_source:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "PROJECT_PTS_SOURCE_VERSION_TAMPERED",
+                    "message": (
+                        "This model version already has an immutable PTS publication whose source "
+                        "no longer matches the frozen version graph"
+                    ),
+                    "evidence": [
+                        {
+                            "project_id": resolved_project_id,
+                            "model_version_id": resolved_version_id,
+                            "pts_uuid": pts_uuid,
+                            "published_artifact_id": str(existing.id),
+                            "published_version": int(existing.published_version or 0),
+                            "published_source": existing_source,
+                            "current_source": source,
+                        }
+                    ],
+                },
+            )
+        resource = db.query(PtsResource).filter(PtsResource.pts_uuid == pts_uuid).first()
+        if resource is not None and set_active:
+            resource.active_published_version = (
+                int(existing.published_version)
+                if existing.published_version is not None
+                else resource.active_published_version
+            )
+            db.commit()
+        return _project_pts_publish_response(
+            project_id=resolved_project_id,
+            pts_uuid=pts_uuid,
+            pts_node_id=pts_node_id,
+            published_row=existing,
+            graph_hash=str(existing.graph_hash or pts_graph_hash),
+            set_active=set_active,
+            source=existing_source,
+        )
+
+    definition = extract_pts_definition(
+        graph=built_graph_model,
+        pts_node_id=pts_node_id,
+        graph_hash=pts_graph_hash,
+    )
+    _force_project_pts_publication_policy(definition)
+    ports_policy = definition.get("ports_policy") if isinstance(definition.get("ports_policy"), dict) else None
+
+    try:
+        compile_result = compile_pts(
+            built_graph_model,
+            pts_node_id,
+            ports_policy=ports_policy,
+            db=db,
+        )
+    except ValueError as exc:
+        _raise_project_pts_compile_http(exc, pts_node_id)
+
+    validation = compile_result.get("validation")
+    artifact = compile_result.get("artifact") if isinstance(compile_result.get("artifact"), dict) else {}
+    virtual_processes = artifact.get("virtual_processes") if isinstance(artifact.get("virtual_processes"), list) else []
+    if validation is None or not bool(getattr(validation, "ok", False)) or not virtual_processes:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "PROJECT_PTS_COMPILE_FAILED",
+                "message": "PTS compile did not produce a valid publishable artifact",
+                "evidence": [
+                    {
+                        "pts_node_id": pts_node_id,
+                        "errors": list(getattr(validation, "errors", []) or []),
+                        "virtual_process_count": len(virtual_processes),
+                    }
+                ],
+            },
+        )
+
+    transient_compile_row = PtsCompileArtifact(
+        project_id=resolved_project_id,
+        pts_node_id=pts_node_id,
+        pts_uuid=pts_uuid,
+        graph_hash=str(compile_result["graph_hash"]),
+        compile_version=None,
+        ok=bool(getattr(validation, "ok", False)),
+        matrix_size=int(getattr(validation, "matrix_size", 0) or 0),
+        invertible=bool(getattr(validation, "invertible", False)),
+        errors_json=list(getattr(validation, "errors", []) or []),
+        warnings_json=list(getattr(validation, "warnings", []) or []),
+        artifact_json=artifact,
+    )
+    external_payload = build_pts_external_payload(
+        project_id=resolved_project_id,
+        pts_uuid=pts_uuid,
+        definition=definition,
+        compile_row=transient_compile_row,
+    )
+    external_payload["source"] = dict(source)
+    _assert_published_product_coverage(built_graph=built_graph_model, external_payload=external_payload)
+
+    definition_row = upsert_pts_definition(
+        db=db,
+        project_id=resolved_project_id,
+        definition=definition,
+    )
+    compile_row, _ = upsert_pts_compile_artifact(
+        db=db,
+        project_id=resolved_project_id,
+        pts_node_id=pts_node_id,
+        force_recompile=False,
+        compile_result=compile_result,
+    )
+    published_row = upsert_pts_external_artifact(
+        db=db,
+        project_id=resolved_project_id,
+        pts_uuid=pts_uuid,
+        pts_node_id=pts_node_id,
+        graph_hash=str(compile_row.graph_hash),
+        payload=external_payload,
+        source_compile_id=str(compile_row.id),
+        source_compile_version=(
+            int(compile_row.compile_version) if compile_row.compile_version is not None else None
+        ),
+        set_active=set_active,
+    )
+    resource = _upsert_pts_resource_from_definition(
+        db=db,
+        definition_row=definition_row,
+        compile_row=compile_row,
+    )
+    resource.latest_published_version = (
+        int(published_row.published_version or 0) or resource.latest_published_version
+    )
+    resource.published_at = published_row.updated_at or published_row.created_at
+    resource.compiled_graph_hash = str(published_row.graph_hash or "") or resource.compiled_graph_hash
+    if set_active:
+        resource.active_published_version = int(published_row.published_version or 0)
+    resource.shell_node_json = _build_pts_shell_snapshot_from_external(
+        row=resource,
+        external=published_row,
+    )
+    db.commit()
+    db.refresh(published_row)
+
+    return _project_pts_publish_response(
+        project_id=resolved_project_id,
+        pts_uuid=pts_uuid,
+        pts_node_id=pts_node_id,
+        published_row=published_row,
+        graph_hash=str(published_row.graph_hash or pts_graph_hash),
+        set_active=set_active,
+        source=source,
     )
 
 

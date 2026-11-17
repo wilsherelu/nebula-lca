@@ -143,6 +143,7 @@ def _sanitize_pts_ports_policy(*, ports_policy: dict | None, pts_graph: dict | N
             "source_process_uuid": str(row.get("source_process_uuid") or row.get("sourceProcessUuid") or "").strip(),
             "source_process_name": str(row.get("source_process_name") or row.get("sourceProcessName") or "").strip(),
             "source_node_id": str(row.get("source_node_id") or row.get("sourceNodeId") or "").strip(),
+            "source_port_id": str(row.get("source_port_id") or row.get("sourcePortId") or "").strip(),
             "internal_exposed": bool(row.get("internal_exposed") if "internal_exposed" in row else row.get("internalExposed")),
             "external_visible": bool(
                 row.get("external_visible")
@@ -166,6 +167,7 @@ def _sanitize_pts_ports_policy(*, ports_policy: dict | None, pts_graph: dict | N
             "source_process_uuid": str(row.get("source_process_uuid") or row.get("sourceProcessUuid") or "").strip(),
             "source_process_name": str(row.get("source_process_name") or row.get("sourceProcessName") or "").strip(),
             "source_node_id": str(row.get("source_node_id") or row.get("sourceNodeId") or "").strip(),
+            "source_port_id": str(row.get("source_port_id") or row.get("sourcePortId") or "").strip(),
             "internal_exposed": bool(row.get("internal_exposed") if "internal_exposed" in row else row.get("internalExposed")),
             "external_visible": bool(
                 row.get("external_visible")
@@ -371,6 +373,7 @@ def _normalize_pts_ports_policy_from_graph(*, pts_graph: dict, fallback_policy: 
                 "source_process_uuid": process_uuid,
                 "source_process_name": process_name,
                 "source_node_id": node_id,
+                "source_port_id": str(port.id or ""),
             }
             fallback_row = fallback_input_map.get(_derived_row_key(derived))
             derived["internal_exposed"] = _policy_bool(
@@ -402,6 +405,7 @@ def _normalize_pts_ports_policy_from_graph(*, pts_graph: dict, fallback_policy: 
                 "source_process_uuid": process_uuid,
                 "source_process_name": process_name,
                 "source_node_id": node_id,
+                "source_port_id": str(port.id or ""),
                 "is_product": is_product,
             }
             fallback_row = fallback_output_map.get(_derived_row_key(derived))
@@ -451,6 +455,11 @@ def _upsert_pts_resource_from_graph(*, db: Session, project_id: str, graph: Hybr
         .filter(PtsResource.pts_uuid == pts_uuid)
         .first()
     )
+    if resource is not None and str(resource.project_id or "") != str(project_id or ""):
+        # pts_uuid is globally unique and pins one source publication.  A graph
+        # in another project may reference that exact artifact, but must never
+        # re-home or overwrite the source project's resource.
+        return resource
     if resource is None:
         resource = PtsResource(
             project_id=project_id,
@@ -548,7 +557,59 @@ def _load_pts_active_external_artifact(
     db: Session,
     project_id: str,
     pts_uuid: str,
+    artifact_id: str | None = None,
+    published_version: int | None = None,
 ) -> PtsExternalArtifact | None:
+    """Resolve a PTS artifact.
+
+    Explicit ``artifact_id`` / ``published_version`` bindings win.  This keeps
+    cross-project references pinned to their exact immutable publication even
+    when the source project later activates another version.  Active/latest
+    resolution is only used when the caller did not provide an exact binding.
+    """
+
+    exact_artifact_id = str(artifact_id or "").strip()
+    if exact_artifact_id:
+        row = (
+            db.query(PtsExternalArtifact)
+            .filter(PtsExternalArtifact.id == exact_artifact_id)
+            .first()
+        )
+        if row is not None:
+            if str(row.pts_uuid or "") != str(pts_uuid or ""):
+                return None
+            return row
+        if published_version is None:
+            return None
+
+    if published_version is not None:
+        row = (
+            db.query(PtsExternalArtifact)
+            .filter(
+                PtsExternalArtifact.project_id == project_id,
+                PtsExternalArtifact.pts_uuid == pts_uuid,
+                PtsExternalArtifact.published_version == int(published_version),
+            )
+            .first()
+        )
+        if row is not None:
+            return row
+        # Cross-project consumers know the source publication version but may
+        # not persist the source project id.  pts_uuid is globally unique per
+        # source project version, so an exact version lookup is still pinned.
+        return (
+            db.query(PtsExternalArtifact)
+            .filter(
+                PtsExternalArtifact.pts_uuid == pts_uuid,
+                PtsExternalArtifact.published_version == int(published_version),
+            )
+            .order_by(
+                PtsExternalArtifact.updated_at.desc(),
+                PtsExternalArtifact.created_at.desc(),
+            )
+            .first()
+        )
+
     resource = (
         db.query(PtsResource)
         .filter(PtsResource.project_id == project_id, PtsResource.pts_uuid == pts_uuid)
@@ -952,6 +1013,8 @@ def _bind_pts_published_versions_for_graph(*, db: Session, project_id: str, grap
             db=db,
             project_id=project_id,
             pts_uuid=pts_uuid,
+            artifact_id=node.pts_published_artifact_id,
+            published_version=node.pts_published_version,
         )
         if external is None:
             node.pts_published_version = None
@@ -1017,6 +1080,8 @@ def _load_published_compile_rows_for_graph(
             db=db,
             project_id=project_id,
             pts_uuid=pts_uuid,
+            artifact_id=node.pts_published_artifact_id,
+            published_version=node.pts_published_version,
         )
         effective_hash = graph_hash or expected_pts_graph_hash
         if external is None:
@@ -1143,6 +1208,7 @@ def build_flattened_graph_for_run_pts(*, graph: HybridGraph, compile_rows: list[
             "isProduct": bool(item.get("isProduct", False)),
             "sourceProcessUuid": item.get("sourceProcessUuid") or item.get("source_process_uuid"),
             "sourceNodeId": item.get("sourceNodeId") or item.get("source_node_id"),
+            "sourcePortId": item.get("sourcePortId") or item.get("source_port_id"),
         }
 
     def _vp_inputs(vp: dict) -> list[dict]:
@@ -1541,6 +1607,7 @@ def _slim_exchange_row(item: dict | None, fallback_direction: str, include_amoun
         "sourceProcessUuid": str(item.get("source_process_uuid") or item.get("sourceProcessUuid") or ""),
         "sourceProcessName": str(item.get("source_process_name") or item.get("sourceProcessName") or ""),
         "sourceNodeId": str(item.get("source_node_id") or item.get("sourceNodeId") or ""),
+        "sourcePortId": str(item.get("source_port_id") or item.get("sourcePortId") or ""),
         "direction": direction,
         "isProduct": bool(item.get("isProduct") if "isProduct" in item else item.get("is_product")),
         "internalExposed": item.get("internalExposed", item.get("internal_exposed")),
@@ -1838,6 +1905,7 @@ def _external_row_to_flow_port(row: dict, *, idx: int, direction: str, flow_type
         "sourceProcessUuid": str(row.get("sourceProcessUuid") or row.get("source_process_uuid") or ""),
         "sourceProcessName": str(row.get("sourceProcessName") or row.get("source_process_name") or ""),
         "sourceNodeId": str(row.get("sourceNodeId") or row.get("source_node_id") or ""),
+        "sourcePortId": str(row.get("sourcePortId") or row.get("source_port_id") or ""),
         "isProduct": bool(row.get("isProduct", False)),
         "allocationFactor": row.get("allocationFactor"),
         "product_key": str(row.get("product_key") or ""),
@@ -2429,10 +2497,18 @@ def build_pts_external_payload(*, project_id: str, pts_uuid: str, definition: di
         flow_uuid = str(policy_row.get("flow_uuid") or policy_row.get("flowUuid") or "").strip()
         source_process_uuid = str(policy_row.get("source_process_uuid") or policy_row.get("sourceProcessUuid") or "").strip()
         source_node_id = str(policy_row.get("source_node_id") or policy_row.get("sourceNodeId") or "").strip()
+        source_port_id = str(policy_row.get("source_port_id") or policy_row.get("sourcePortId") or "").strip()
         candidates = [
             vp for vp in all_virtual_processes
             if str(vp.get("reference_product_flow_uuid") or "") == flow_uuid
         ]
+        if source_port_id:
+            exact = [
+                vp for vp in candidates
+                if str(vp.get("source_port_id") or vp.get("sourcePortId") or "") == source_port_id
+            ]
+            if len(exact) == 1:
+                return exact[0]
         if source_process_uuid:
             exact = [
                 vp for vp in candidates
@@ -2502,6 +2578,7 @@ def build_pts_external_payload(*, project_id: str, pts_uuid: str, definition: di
                 "sourceProcessUuid": source_process_uuid or str(vp.get("source_process_uuid") or ""),
                 "sourceProcessName": source_process_name,
                 "sourceNodeId": source_node_id,
+                "sourcePortId": str(vp.get("source_port_id") or vp.get("sourcePortId") or ""),
                 "direction": "output",
                 "isProduct": True,
                 "internalExposed": True,
@@ -2530,7 +2607,7 @@ def build_pts_external_payload(*, project_id: str, pts_uuid: str, definition: di
         )
 
     def _aggregate_rows(rows: list[dict], *, collapse_source: bool) -> list[dict]:
-        grouped: dict[tuple[str, str, str, str, str, str, str], dict] = {}
+        grouped: dict[tuple[str, str, str, str, str, str, str, str], dict] = {}
         for row in rows:
             key = (
                 str(row.get("flowUuid") or ""),
@@ -2540,6 +2617,7 @@ def build_pts_external_payload(*, project_id: str, pts_uuid: str, definition: di
                 str(row.get("name") or ""),
                 "" if collapse_source else str(row.get("sourceProcessUuid") or ""),
                 "" if collapse_source else str(row.get("sourceNodeId") or ""),
+                "" if collapse_source else str(row.get("sourcePortId") or ""),
             )
             amount = float(row.get("amount") or 0.0)
             if key not in grouped:

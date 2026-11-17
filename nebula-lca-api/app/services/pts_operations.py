@@ -102,6 +102,8 @@ def _bind_pts_published_versions_for_graph(*, db: Session, project_id: str, grap
             db=db,
             project_id=project_id,
             pts_uuid=pts_uuid,
+            artifact_id=node.pts_published_artifact_id,
+            published_version=node.pts_published_version,
         )
         if external is None:
             node.pts_published_version = None
@@ -171,7 +173,13 @@ def _build_pts_validation_summary(*, db: Session, project_id: str, graph: Hybrid
             .filter(PtsResource.project_id == project_id, PtsResource.pts_uuid == pts_uuid)
             .first()
         )
-        external = _pr._load_pts_active_external_artifact(db=db, project_id=project_id, pts_uuid=pts_uuid)
+        external = _pr._load_pts_active_external_artifact(
+            db=db,
+            project_id=project_id,
+            pts_uuid=pts_uuid,
+            artifact_id=node.pts_published_artifact_id,
+            published_version=node.pts_published_version,
+        )
         if external is not None:
             continue
         reason = "pts_resource_missing"
@@ -225,7 +233,13 @@ def _project_pts_external_ports_into_graph(*, db: Session, project_id: str, grap
         pts_uuid = str(node.pts_uuid or node.process_uuid or node.id).strip()
         if not pts_uuid:
             continue
-        external = _pr._load_pts_active_external_artifact(db=db, project_id=project_id, pts_uuid=pts_uuid)
+        external = _pr._load_pts_active_external_artifact(
+            db=db,
+            project_id=project_id,
+            pts_uuid=pts_uuid,
+            artifact_id=node.pts_published_artifact_id,
+            published_version=node.pts_published_version,
+        )
         if external is None:
             continue
         node.pts_published_version = (

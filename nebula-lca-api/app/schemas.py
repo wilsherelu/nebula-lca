@@ -124,6 +124,7 @@ class FlowPort(BaseModel):
     source_process_uuid: str | None = Field(default=None, alias="sourceProcessUuid")
     source_process_name: str | None = Field(default=None, alias="sourceProcessName")
     source_node_id: str | None = Field(default=None, alias="sourceNodeId")
+    source_port_id: str | None = Field(default=None, alias="sourcePortId")
     isProduct: bool | None = False
     allocationFactor: float | None = None
     allocationBasis: dict | None = None
@@ -1152,6 +1153,30 @@ class PtsPublishResponse(BaseModel):
     published_at: datetime | None = None
     external_preview: dict = Field(default_factory=dict)
     warnings: list[PtsModelWarning] = Field(default_factory=list)
+
+
+class ProjectPtsPublishRequest(BaseModel):
+    """Request for publishing a frozen project version as a reusable PTS.
+
+    The graph is never accepted from the client: it is always loaded from the
+    exact ``ModelVersion`` path parameter.  Only activation is caller-controlled.
+    """
+
+    set_active: bool = True
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ProjectPtsPublishResponse(BaseModel):
+    project_id: str
+    pts_uuid: str
+    pts_node_id: str
+    published_artifact_id: str
+    published_version: int
+    graph_hash: str
+    set_active: bool = True
+    published_at: datetime | None = None
+    source: dict = Field(default_factory=dict)
 
 
 class PtsPackFinalizeRequest(BaseModel):
