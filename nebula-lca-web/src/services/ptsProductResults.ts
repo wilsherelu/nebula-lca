@@ -129,7 +129,7 @@ const portKeyValues = (port: PtsResultPortLike): string[] =>
 const portIdValues = (port: PtsResultPortLike): string[] =>
   [
     text(port.sourcePortId),
-    text(port.sourcePort_id),
+    text(port.source_port_id),
     text(port.id),
     text(port.legacyPortId),
     text(port.legacy_port_id),
@@ -203,7 +203,9 @@ export const resolvePtsResultPortMatch = <T extends PtsResultPortLike>(
     "source_port_id",
     "sourcePortId",
   ]);
-  const sourcePortId = explicitPortId || parsed?.sourcePortId || "";
+  // product_port_id may identify a normalized virtual output (out_1),
+  // whereas the synthetic process identity preserves the internal source.
+  const sourcePortId = pickText(record, ["source_port_id", "sourcePortId"]) || parsed?.sourcePortId || explicitPortId;
   const stableKeys = [
     pickText(record, ["port_key", "portKey"]),
     pickText(record, ["source_port_key", "sourcePortKey"]),
@@ -239,7 +241,7 @@ export const resolvePtsResultPortMatch = <T extends PtsResultPortLike>(
         (!explicitSource || portMatchesSource(port, explicitSource)) &&
         (!sourcePortId || portMatchesPortId(port, sourcePortId)),
     );
-    const candidates = narrowed.length > 0 ? narrowed : stableMatched;
+    const candidates = narrowed;
     if (candidates.length === 1) {
       return resolution(candidates[0], "matched_stable_key", context);
     }

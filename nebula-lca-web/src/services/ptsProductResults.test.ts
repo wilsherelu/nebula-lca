@@ -36,6 +36,26 @@ const fullProcessUuid = (sourceProcess: string, sourcePort: string): string =>
   `${ptsUuid}::product::${sourceProcess}::${sourcePort}::${flowUuid}`;
 
 describe("resolvePtsResultPort", () => {
+  it("uses the internal source port when the normalized virtual port has a different id", () => {
+    const ports = buildPorts().map((port) => ({ ...port, sourceProcessUuid: "same-process" }));
+    const row = {
+      process_uuid: fullProcessUuid("same-process", "out-electricity-2"),
+      product_flow_uuid: flowUuid,
+      product_port_id: "out_9",
+    };
+    expect(resolvePtsResultPort(row, ports)?.sourcePortId).toBe("out-electricity-2");
+  });
+
+  it("does not use a stable key that conflicts with the explicit source", () => {
+    const row = {
+      product_flow_uuid: flowUuid,
+      product_key: "node-electricity::out-electricity",
+      source_process_uuid: "process-electricity-2",
+      source_port_id: "out-electricity-2",
+    };
+    expect(resolvePtsResultPort(row, buildPorts())).toBeNull();
+  });
+
   it("keeps each same-flow product bound to its own source port when row and port orders are shuffled", () => {
     const ports = buildPorts().reverse();
     const rows = [
