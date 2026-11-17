@@ -1,5 +1,10 @@
-﻿import { useState } from "react";
-import { useLcaGraphStore, type NodeCreateKind } from "../../store/lcaGraphStore";
+﻿import { useEffect, useState } from "react";
+import {
+  getActiveRootProjectId,
+  useLcaGraphStore,
+  type NodeCreateKind,
+} from "../../store/lcaGraphStore";
+import { PublishedPtsImportDialog } from "./PublishedPtsImportDialog";
 
 type CreateCard = {
   id: NodeCreateKind;
@@ -19,6 +24,20 @@ export function NodeCreatorDrawer() {
   const uiLanguage = useLcaGraphStore((state) => state.uiLanguage);
   const openUnitProcessImportDialog = useLcaGraphStore((state) => state.openUnitProcessImportDialog);
   const [collapsed, setCollapsed] = useState(false);
+  const [publishedDialogOpen, setPublishedDialogOpen] = useState(false);
+  const [publishedProjectId, setPublishedProjectId] = useState("");
+  const isRootCanvas = activeCanvasKind === "root";
+
+  useEffect(() => {
+    if (!isRootCanvas) {
+      setPublishedDialogOpen(false);
+    }
+  }, [isRootCanvas]);
+
+  const openPublishedDialog = () => {
+    setPublishedProjectId(getActiveRootProjectId());
+    setPublishedDialogOpen(true);
+  };
 
   const lciTip =
     uiLanguage === "zh"
@@ -112,6 +131,49 @@ export function NodeCreatorDrawer() {
             </div>
           ))}
         </div>
+      )}
+      {!collapsed && (
+        <div className="node-creator-published-entry">
+          <div className="node-creator-published-text">
+            <strong>
+              {uiLanguage === "zh" ? "跨项目引用已发布 PTS" : "Cross-project published PTS"}
+            </strong>
+            <span>
+              {uiLanguage === "zh"
+                ? "从其他项目选择一个已发布版本加入主图；与新建空白 PTS 不同，不会创建可编辑的内部副本。"
+                : "Add one published version from another project to the main graph. This is not blank PTS creation and creates no editable internal copy."}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="node-creator-published-btn"
+            disabled={!isRootCanvas}
+            title={
+              isRootCanvas
+                ? undefined
+                : uiLanguage === "zh"
+                  ? "仅主图可引用已发布 PTS，内部 PTS 画布不可用。"
+                  : "Published PTS can only be referenced on the main graph, not inside a PTS canvas."
+            }
+            onClick={openPublishedDialog}
+          >
+            {uiLanguage === "zh" ? "引用已发布 PTS" : "Use published PTS"}
+          </button>
+          {!isRootCanvas && (
+            <div className="node-creator-published-limit" role="note">
+              {uiLanguage === "zh"
+                ? "当前位于 PTS 内部画布，无法引用已发布 PTS。请返回主图操作。"
+                : "You are inside a PTS canvas. Return to the main graph to reference a published PTS."}
+            </div>
+          )}
+        </div>
+      )}
+      {publishedDialogOpen && isRootCanvas && (
+        <PublishedPtsImportDialog
+          open
+          projectId={publishedProjectId}
+          onClose={() => setPublishedDialogOpen(false)}
+        />
       )}
     </section>
   );

@@ -12,6 +12,7 @@ import { create } from "zustand";
 import { processLibrary } from "../data/processLibrary";
 import type { LcaEdgeData, LcaExchange, LcaGraphPayload } from "../model/exchange";
 import type { FlowPort, LcaNodeData, LcaProcessTemplate, LciRole, ProcessMode } from "../model/node";
+import type { PublishedPtsShell } from "../services/publishedPtsCatalog";
 import { flowPortIdentityKey, flowPortsAreVersionCompatible } from "../model/flowVersionIdentity";
 import {
   buildGraphRelations,
@@ -166,6 +167,11 @@ type UnitProcessImportDialogState = {
   position?: XYPosition;
   targetKind: NodeCreateKind;
 };
+export type AddPublishedPtsShellInput = {
+  expectedProjectId: string;
+  shell: PublishedPtsShell;
+  name?: string;
+};
 type PendingEdgeItem = {
   canvasId: string;
   edge: Edge<LcaEdgeData>;
@@ -308,6 +314,7 @@ type LcaGraphState = {
   openUnitProcessImportDialog: (position?: XYPosition, targetKind?: NodeCreateKind) => void;
   closeUnitProcessImportDialog: () => void;
   addImportedUnitProcesses: (rows: ImportedUnitProcessPayload[], position?: XYPosition) => string[];
+  addPublishedPtsShell: (input: AddPublishedPtsShellInput) => string | null;
   connectIntermediateProvider: (
     consumerNodeId: string,
     consumerPortId: string,
@@ -371,6 +378,36 @@ type LcaGraphState = {
 type TemplatePort = LcaProcessTemplate["inputs"][number];
 
 const ROOT_CANVAS_ID = "root";
+const CURRENT_PROJECT_STORAGE_KEY = "nebula:current_project_id";
+
+const projectIdFromPathname = (): string => {
+  try {
+    const match = /^\/projects\/([^/]+)/.exec(String(window.location.pathname || ""));
+    if (!match?.[1]) {
+      return "";
+    }
+    return decodeURIComponent(match[1]).trim();
+  } catch {
+    return "";
+  }
+};
+
+const storedProjectId = (): string => {
+  try {
+    return String(window.localStorage.getItem(CURRENT_PROJECT_STORAGE_KEY) ?? "").trim();
+  } catch {
+    return "";
+  }
+};
+
+export const resolveRootProjectId = (state: Pick<LcaGraphState, "sourceMetadata">): string => {
+  const metadata = state.sourceMetadata ?? {};
+  const metadataProjectId =
+    String(metadata.project_id ?? metadata.projectId ?? "").trim();
+  return projectIdFromPathname() || storedProjectId() || metadataProjectId;
+};
+
+export const getActiveRootProjectId = (): string => resolveRootProjectId(useLcaGraphStore.getState());
 const RULE_HINTS = {
   missingNode: `无法连线：来源过程或目标过程不存在。`,
   selfLoop: `无法连线：不允许同一过程自连接。`,
@@ -5005,6 +5042,98 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       };
     });
     return createdIds;
+  },
+  addPublishedPtsShell: (input) => {
+    let createdNodeId: string | null = null;
+    set((state) => {
+      if (state.activeCanvasId !== ROOT_CANVAS_ID || state.activeCanvasKind !== "root") {
+        return state;
+      }
+      const expectedProjectId = String(input.expectedProjectId ?? "").trim();
+      const resolvedProjectId = resolveRootProjectId(state);
+      if (!expectedProjectId || !resolvedProjectId || resolvedProjectId !== expectedProjectId) {
+        return state;
+      }
+      const shell = input.shell;
+      const shellNode = shell?.shell_node;
+      if (
+        !shell ||
+        !shellNode ||
+        String(shell.artifact_id ?? "").trim() === "" ||
+        String(shell.pts_uuid ?? "").trim() === "" ||
+        !Number.isSafeInteger(Number(shell.published_version)) ||
+        Number(shell.published_version) < 1
+      ) {
+        return state;
+      }
+
+      const normalizeShellPort = (raw: unknown, direction: "input" | "output"): FlowPort | null => {
+        if (!raw || typeof raw !== "object") {
+          return null;
+        }
+        const port = raw as Partial<FlowPort> & Record<string, unknown>;
+        const typeRaw = String(port.type ?? "technosphere");
+        const type: FlowPort["type"] =
+          typeRaw === "biosphere" || typeRaw === "energy" ? typeRaw : "technosphere";
+        return {
+          ...(port as FlowPort),
+          id: String(port.id ?? "").trim() || `${direction}_${uid()}`,
+          flowUuid: String(port.flowUuid ?? "").trim(),
+          name: String(port.name ?? "").trim(),
+          unit: String(port.unit ?? "").trim() || "kg",
+          amount: Number.isFinite(Number(port.amount)) ? Number(port.amount) : 0,
+          type,
+          direction,
+          showOnNode: port.showOnNode !== false,
+        };
+      };
+      const inputs = (Array.isArray(shellNode.inputs) ? shellNode.inputs : [])
+        .map((port) => normalizeShellPort(port, "input"))
+        .filter((port): port is FlowPort => Boolean(port));
+      const outputs = (Array.isArray(shellNode.outputs) ? shellNode.outputs : [])
+        .map((port) => normalizeShellPort(port, "output"))
+        .filter((port): port is FlowPort => Boolean(port));
+      const primaryOutput = outputs.find((port) => port.isProduct) ?? outputs[0];
+
+      const active = state.canvases[state.activeCanvasId];
+      const shellName = String(shellNode.name ?? "").trim();
+      const baseName =
+        String(input.name ?? "").trim() ||
+        (shellName && !shellName.includes("::") ? shellName : "") ||
+        primaryOutput?.name ||
+        "PTS";
+      const node: Node<LcaNodeData> = sanitizeMarketNode({
+        id: `node_${uid()}`,
+        type: "lcaProcess",
+        position: getAutoNodePosition(active),
+        data: {
+          nodeKind: "pts_module",
+          mode: "normalized",
+          ptsUuid: shell.pts_uuid,
+          ptsPublishedVersion: Number(shell.published_version),
+          ptsPublishedArtifactId: shell.artifact_id,
+          processUuid: String(shellNode.process_uuid ?? "").trim() || shell.pts_uuid,
+          name: buildUniqueNodeName(active.nodes, baseName, state.uiLanguage),
+          location: String(shellNode.location ?? "").trim() || "Plant Internal",
+          referenceProduct:
+            String(shellNode.reference_product ?? "").trim() || primaryOutput?.name || "PTS",
+          referenceProductFlowUuid: primaryOutput?.flowUuid,
+          referenceProductDirection: "output",
+          inputs,
+          outputs,
+        },
+      });
+      createdNodeId = node.id;
+      return {
+        ...updateActiveCanvas(state, (canvas) => ({
+          ...canvas,
+          nodes: [...canvas.nodes, node],
+        })),
+        selection: { nodeIds: [node.id], edgeIds: [], nodeId: node.id },
+        connectionHint: undefined,
+      };
+    });
+    return createdNodeId;
   },
   connectIntermediateProvider: (consumerNodeId, consumerPortId, provider) => {
     let createdNodeId: string | undefined;
