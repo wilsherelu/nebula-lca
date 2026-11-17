@@ -743,6 +743,7 @@ body,
 }
 
 .run-analysis-table--product-cfp {
+  min-width: 680px;
   table-layout: fixed;
 }
 
