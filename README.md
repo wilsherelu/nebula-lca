@@ -54,6 +54,27 @@ Missing characterization factors are reported as incomplete results; unlinked
 background inputs leave a partial inventory rather than a complete life-cycle
 footprint. These source changes do not update previously released installers.
 
+### Export a published PTS boundary (local operator)
+
+From `nebula-lca-api`, an operator can export the approved boundary of one
+exact published project version for out-of-band sharing:
+
+```bash
+python -m app.services.park_pts_export \
+  --source-id example-source \
+  --project-id <project-id> \
+  --artifact-id <published-artifact-id>
+```
+
+The command reads the configured local database and writes one UTF-8 JSON
+document to stdout. It does not write files or modify the database, and it
+never selects a latest, active, or draft publication. The operator shares that
+JSON document together with the `source-id`; it contains only source
+provenance and the approved product columns (per-product inputs and elementary
+flows). The document's `sha256` covers its schema version, source, and
+products, so it verifies that a copy is internally consistent and unchanged.
+It does not establish who created or authorized the document.
+
 ## Project Backup and Reproduction
 
 Nebula's native project bundle (`*.nebula.zip`) is the lossless backup format for
