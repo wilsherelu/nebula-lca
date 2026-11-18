@@ -36,6 +36,24 @@ In `nebula-lca-web`, run `pnpm run test:run --maxWorkers=2` and `pnpm run build`
 - Partially terminated system (PTS) packaging for reusable and privacy-aware modular release
 - Calculation and impact assessment result presentation
 
+## Reuse a saved project as a PTS
+
+In the current source version, choose **Publish as PTS** in project management
+and select an exact saved version. Unsaved edits are excluded. The existing PTS
+compiler produces separate boundary inventories for each product, preserving
+the source process and port even when products share the same Flow UUID.
+
+Open another project's main graph and choose **Use published PTS** in the node
+creation area. Select the source project and saved version, then add the
+publication, connect its product ports, save, and calculate. The reference pins
+the published artifact: publishing a newer source version does not silently
+replace an existing reference. A repeated publication of the same saved version
+reuses its artifact. Creating a PTS inside a project remains available.
+
+Missing characterization factors are reported as incomplete results; unlinked
+background inputs leave a partial inventory rather than a complete life-cycle
+footprint. These source changes do not update previously released installers.
+
 ## Project Backup and Reproduction
 
 Nebula's native project bundle (`*.nebula.zip`) is the lossless backup format for
