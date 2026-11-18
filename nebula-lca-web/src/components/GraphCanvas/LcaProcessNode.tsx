@@ -1,11 +1,12 @@
 import { getApiBase } from "../../apiBase";
-import { Handle, Position, useUpdateNodeInternals, type NodeProps } from "@xyflow/react";
+import { useUpdateNodeInternals, type NodeProps } from "@xyflow/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type React from "react";
 import type { FlowPort, LcaNodeData } from "../../model/node";
 import { fetchFlowReferenceCached } from "../../services/flowReferenceCache";
 import { useLcaGraphStore } from "../../store/lcaGraphStore";
 import { getLocalizedText } from "../../utils/localizedText";
+import { GraphPortRow, HiddenGraphPortHandles } from "../SharedGraph/GraphPortRow";
 
 const API_BASE = getApiBase();
 
@@ -17,17 +18,6 @@ const sectionTitleStyle: React.CSSProperties = {
   textTransform: "uppercase",
   letterSpacing: 0.2,
 };
-
-const hiddenHandleStyle = (side: "left" | "right", topPercent: number): React.CSSProperties => ({
-  opacity: 0,
-  width: 1,
-  height: 1,
-  pointerEvents: "none",
-  top: `${topPercent}%`,
-  transform: "translateY(-50%)",
-  left: side === "left" ? -4 : undefined,
-  right: side === "right" ? -4 : undefined,
-});
 
 const getHiddenHandleTop = (section: "inputs" | "outputs", index: number, total: number): number => {
   const safeTotal = Math.max(1, total);
@@ -392,14 +382,15 @@ export function LcaProcessNode(props: NodeProps) {
     return visibleInputs.map((input) => {
       const inputLabel = getDisplayFlowName(input.name, input.flowUuid, input);
       return (
-        <div key={input.id} style={itemStyle}>
-          <Handle type="target" position={Position.Left} id={`in:${input.id}`} style={activeHandleStyle} />
-          <Handle type="target" position={Position.Left} id={`inl:${input.id}`} style={{ ...activeHandleStyle, opacity: 0 }} />
-          <Handle type="target" position={Position.Right} id={`inr:${input.id}`} style={activeHandleStyle} />
-          <span style={inputLabelStyle} title={inputLabel}>
-            {inputLabel}
-          </span>
-        </div>
+        <GraphPortRow
+          key={input.id}
+          direction="input"
+          portId={input.id}
+          label={inputLabel}
+          rowStyle={itemStyle}
+          labelStyle={inputLabelStyle}
+          handleStyle={activeHandleStyle}
+        />
       );
     });
   }, [activeHandleStyle, freezeNodeContent, inputLabelStyle, itemStyle, visibleInputs]);
@@ -414,14 +405,15 @@ export function LcaProcessNode(props: NodeProps) {
           ? formatPtsOutputLabel(output)
           : getDisplayFlowName(output.name, output.flowUuid, output);
       return (
-        <div key={output.id} style={outputItemStyle}>
-          <Handle type="source" position={Position.Left} id={`outl:${output.id}`} style={activeHandleStyle} />
-          <span style={outputLabelStyle} title={outputLabel}>
-            {outputLabel}
-          </span>
-          <Handle type="source" position={Position.Right} id={`out:${output.id}`} style={activeHandleStyle} />
-          <Handle type="source" position={Position.Right} id={`outr:${output.id}`} style={{ ...activeHandleStyle, opacity: 0 }} />
-        </div>
+        <GraphPortRow
+          key={output.id}
+          direction="output"
+          portId={output.id}
+          label={outputLabel}
+          rowStyle={outputItemStyle}
+          labelStyle={outputLabelStyle}
+          handleStyle={activeHandleStyle}
+        />
       );
     });
   }, [activeHandleStyle, data.nodeKind, freezeNodeContent, outputFlowCount, outputItemStyle, outputLabelStyle, visibleOutputs]);
@@ -491,21 +483,23 @@ export function LcaProcessNode(props: NodeProps) {
         {hiddenInputs.map((input, index) => {
           const top = getHiddenHandleTop("inputs", index, hiddenInputs.length);
           return (
-          <div key={`hidden-in-${input.id}`}>
-            <Handle type="target" position={Position.Left} id={`in:${input.id}`} style={hiddenHandleStyle("left", top)} />
-            <Handle type="target" position={Position.Left} id={`inl:${input.id}`} style={hiddenHandleStyle("left", top)} />
-            <Handle type="target" position={Position.Right} id={`inr:${input.id}`} style={hiddenHandleStyle("right", top)} />
-          </div>
+            <HiddenGraphPortHandles
+              key={`hidden-in-${input.id}`}
+              direction="input"
+              portId={input.id}
+              topPercent={top}
+            />
           );
         })}
         {hiddenOutputs.map((output, index) => {
           const top = getHiddenHandleTop("outputs", index, hiddenOutputs.length);
           return (
-          <div key={`hidden-out-${output.id}`}>
-            <Handle type="source" position={Position.Left} id={`outl:${output.id}`} style={hiddenHandleStyle("left", top)} />
-            <Handle type="source" position={Position.Right} id={`out:${output.id}`} style={hiddenHandleStyle("right", top)} />
-            <Handle type="source" position={Position.Right} id={`outr:${output.id}`} style={hiddenHandleStyle("right", top)} />
-          </div>
+            <HiddenGraphPortHandles
+              key={`hidden-out-${output.id}`}
+              direction="output"
+              portId={output.id}
+              topPercent={top}
+            />
           );
         })}
       </div>
