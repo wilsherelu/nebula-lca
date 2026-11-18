@@ -1,9 +1,7 @@
 import { getApiBase } from "../../apiBase";
 import {
-  Background,
-  Controls,
+  type Edge,
   type Node,
-  ReactFlow,
   ReactFlowProvider,
   type Connection,
   type NodeChange,
@@ -14,6 +12,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type React from "react";
 import { LcaExchangeEdge } from "./LcaExchangeEdge";
 import { LcaProcessNode } from "./LcaProcessNode";
+import { EditableGraphSurface } from "../SharedGraph/EditableGraphSurface";
+import type { LcaEdgeData } from "../../model/exchange";
 import type { LcaNodeData } from "../../model/node";
 import { useLcaGraphStore } from "../../store/lcaGraphStore";
 
@@ -555,19 +555,15 @@ function GraphCanvasInner(props: {
         setMenu({ x: event.clientX, y: event.clientY, kind: "pane", flowPos });
       }}
     >
-      <ReactFlow
+      <EditableGraphSurface<Node<LcaNodeData>, Edge<LcaEdgeData>>
         nodes={nodes}
         edges={mountedEdges}
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
         onlyRenderVisibleElements={ENABLE_LARGE_GRAPH_VISIBLE_CULLING && largeGraphMode && !isViewportDegraded}
         defaultViewport={viewport}
-        minZoom={0.3}
-        deleteKeyCode={["Backspace", "Delete"]}
-        multiSelectionKeyCode="Shift"
         selectionOnDrag={interactionMode === "cursor"}
         panOnDrag={interactionMode === "hand"}
-        nodesDraggable
         nodesConnectable={!isNodeDragging && !isViewportDegraded}
         elementsSelectable={!isViewportDegraded}
         onConnect={onConnect}
@@ -696,10 +692,7 @@ function GraphCanvasInner(props: {
             setIsViewportMoving(false);
           }, VIEWPORT_DEGRADE_RESTORE_DELAY_MS);
         }}
-      >
-        <Background gap={18} size={1} color="#d6dde2" />
-        <Controls />
-      </ReactFlow>
+      />
       <div className="canvas-mode-switch" role="group" aria-label="canvas-interaction-mode">
         <div className="canvas-mode-switch-group">
           <button
