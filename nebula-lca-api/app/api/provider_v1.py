@@ -14,6 +14,7 @@ from ..provider_schemas import (
 )
 from ..services.provider_v1 import (
     ProviderContractError,
+    engine_identity,
     get_model_snapshot,
     resolve_catalog,
     resolve_flow_candidates,
@@ -21,6 +22,11 @@ from ..services.provider_v1 import (
     solve_provider,
 )
 from ..services.provider_idempotency import execute_idempotent_solve
+from ..services.park_activity_solve import (
+    ParkActivitySolveRequest,
+    ParkActivitySolveResponse,
+    solve_park_activity,
+)
 
 
 router = APIRouter(prefix="/api/provider/v1", tags=["provider-v1"])
@@ -70,6 +76,14 @@ def solve(
         _raise_contract_error(exc)
 
     return response
+
+
+@router.post("/park-inventory/solve", response_model=ParkActivitySolveResponse)
+def park_inventory_solve(payload: ParkActivitySolveRequest) -> ParkActivitySolveResponse:
+    try:
+        return solve_park_activity(payload, engine=engine_identity())
+    except ProviderContractError as exc:
+        _raise_contract_error(exc)
 
 
 @router.post("/catalog/resolve", response_model=ProviderCatalogResolveResponse)
