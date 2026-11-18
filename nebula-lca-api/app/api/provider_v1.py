@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import Response
+from fastapi.routing import APIRoute
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -78,12 +80,37 @@ def solve(
     return response
 
 
-@router.post("/park-inventory/solve", response_model=ParkActivitySolveResponse)
+class _ParkInventoryRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def handle_without_echoing_invalid_values(request):
+            try:
+                return await handle(request)
+            except RequestValidationError as exc:
+                # JSON exponent overflow can reach validation as infinity.
+                # Returning the raw input would make the 422 body unencodable.
+                detail = [
+                    {key: error[key] for key in ("loc", "msg", "type")}
+                    for error in exc.errors()
+                ]
+                raise HTTPException(status_code=422, detail=detail) from exc
+
+        return handle_without_echoing_invalid_values
+
+
+_park_inventory = APIRouter(route_class=_ParkInventoryRoute)
+
+
+@_park_inventory.post("/park-inventory/solve", response_model=ParkActivitySolveResponse)
 def park_inventory_solve(payload: ParkActivitySolveRequest) -> ParkActivitySolveResponse:
     try:
         return solve_park_activity(payload, engine=engine_identity())
     except ProviderContractError as exc:
         _raise_contract_error(exc)
+
+
+router.include_router(_park_inventory)
 
 
 @router.post("/catalog/resolve", response_model=ProviderCatalogResolveResponse)
