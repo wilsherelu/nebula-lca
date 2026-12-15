@@ -230,6 +230,26 @@ class TestClassifySourceSpace:
 # ---------------------------------------------------------------------------
 
 class TestScanSourceSpaceNoBlock:
+    @pytest.mark.parametrize("source,flow_id,custom,compatible,allowed", [
+        ("tidas_bundle_import", "known", False, True, True),
+        ("tidas_bundle_import", "unlisted", False, True, False),
+        ("tidas_bundle_import", "known", True, True, False),
+        ("tidas_bundle_import", "known", False, False, False),
+        ("ecoinvent", "known", False, True, False),
+        ("unknown", "known", False, True, False),
+    ])
+    def test_reexport_requires_local_ef_identity(self, tmp_path, source, flow_id, custom, compatible, allowed):
+        index = tmp_path / "flow_index.csv"
+        index.write_text("Index;FlowUUID;Name\n1;known;Example\n", encoding="utf-8")
+        flow = _make_flow_mock(flow_id, "Elementary flow", source)
+        flow.is_custom = custom
+        flow.tidas_compatible = compatible
+        db = _build_fake_db("proj-1", {flow_id: flow}, _make_graph())
+        with patch("app.ingest._resolve_default_ef31_flow_index_path", return_value=index):
+            assert _scan_source_space(db, {flow_id}, ExportReport()) is allowed
+        with patch("app.ingest._resolve_default_ef31_flow_index_path", return_value=None):
+            assert not _scan_source_space(db, {flow_id}, ExportReport())
+
     def test_ef_tiangong_only(self):
         flows = {
             "ef-flow-1": _make_flow_mock("ef-flow-1", "Elementary flow", "EF3.1"),

@@ -30,6 +30,8 @@ type CatalogProcessItem = {
 };
 
 type ProcessExchange = {
+  source_exchange_id?: string | null;
+  data_set_internal_id?: string | number | null;
   flow_uuid?: string;
   flow_source_namespace?: string;
   flow_version?: string;
@@ -115,6 +117,8 @@ const toPort = (
   uiLanguage: "zh" | "en",
 ): FlowPort => {
   const flowNameEnRaw = getLocalizedText(ex.flow_name_en, "en", "").trim();
+  const sourceId = String(ex.source_exchange_id ?? "").trim();
+  const internalId = String(ex.data_set_internal_id ?? "").trim();
   const displayName = uiLanguage === "en"
     ? (flowNameEnRaw || getLocalizedText(ex.flow_name, "en", String(ex.flow_uuid ?? "Unnamed Flow")))
     : getLocalizedText(ex.flow_name, uiLanguage, flowNameEnRaw || String(ex.flow_uuid ?? "Unnamed Flow"));
@@ -136,6 +140,10 @@ const toPort = (
     allocationFactor: ex.allocation_factor ?? ex.allocationFactor,
     allocationBasis: ex.allocation_basis ?? ex.allocationBasis,
     type: mapExchangeType(ex.flow_type ?? ex.type),
+    metadata: sourceId || internalId ? {
+      ...(sourceId ? { source_exchange_id: sourceId } : {}),
+      ...(internalId ? { data_set_internal_id: internalId } : {}),
+    } : undefined,
     direction,
     showOnNode: true,
   };
@@ -646,9 +654,12 @@ export function UnitProcessImportDialog() {
 
   return (
     <div className="overlay-modal">
-      <div className="overlay-panel unit-import-panel" onClick={(event) => event.stopPropagation()}>
+      <div className="overlay-panel unit-import-panel" role="dialog" aria-modal="true"
+        aria-labelledby="process-catalog-title" onClick={(event) => event.stopPropagation()}>
         <div className="overlay-head">
-          <strong>{zh ? `导入已有${targetKindLabel(targetKind, true)}` : `Import Existing ${targetKindLabel(targetKind, false)}`}</strong>
+          <strong id="process-catalog-title">{targetKind === "unit_process"
+            ? (zh ? "导入过程节点" : "Import process")
+            : (zh ? `导入已有${targetKindLabel(targetKind, true)}` : `Import Existing ${targetKindLabel(targetKind, false)}`)}</strong>
           <button type="button" className="drawer-close-btn" onClick={closeDialog}>
             {zh ? "关闭" : "Close"}
           </button>

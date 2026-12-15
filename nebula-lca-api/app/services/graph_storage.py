@@ -55,7 +55,7 @@ _ROOT_CANVAS_SHELL_KEYS = {"id", "name", "kind"}
 
 def slim_flowport_for_storage(port: dict) -> dict:
     """Strip derived FlowPort fields, keep only core modelling data."""
-    return {k: v for k, v in port.items() if k not in _FLOWPORT_DERIVED_KEYS}
+    return {k: v for k, v in port.items() if k not in _FLOWPORT_DERIVED_KEYS and not (k == "metadata" and v is None)}
 
 
 def slim_node_for_storage(node: dict) -> dict:
@@ -428,7 +428,7 @@ def repair_tidas_product_flags(graph: Any) -> list[dict[str, str]]:
     """Map TIDAS quantitative references to Nebula product flags.
 
     ILCD/TIDAS output markers are not Nebula product definitions. A port is a
-    product only when it is the exact quantitative-reference output, carries
+    product only when it is the exact quantitative reference, carries
     an explicit allocation factor, or was identified by the TIDAS import policy
     for quantity allocation.
     """
@@ -436,6 +436,9 @@ def repair_tidas_product_flags(graph: Any) -> list[dict[str, str]]:
     repairs: list[dict[str, str]] = []
     for node in nodes or []:
         get_node = node.get if isinstance(node, dict) else lambda key, default=None: getattr(node, key, default)
+        if (get_node("reference_product_direction") or get_node("referenceProductDirection")) == "input":
+            # A matching output is not the referenced waste-treatment input.
+            continue
         outputs = get_node("outputs", []) or []
         if not outputs:
             continue
@@ -451,13 +454,31 @@ def repair_tidas_product_flags(graph: Any) -> list[dict[str, str]]:
 
         candidates = [
             port for port in outputs
-            if reference_uuid and str(port_value(port, "flowUuid", "flow_uuid") or "").strip() == reference_uuid
+            if reference_uuid and port_value(port, "type") != "biosphere"
+            and str(port_value(port, "flowUuid", "flow_uuid") or "").strip() == reference_uuid
         ]
         if len(candidates) != 1:
             continue
         reference_port = candidates[0]
         reference_flow_uuid = str(port_value(reference_port, "flowUuid", "flow_uuid") or "").strip()
         changed = False
+        # Older bundles can retain the previous co-product's display name.
+        # Keep custom/localized labels unless they identify a different output.
+        label = str(get_node("reference_product") or "").strip()
+        selected = str(port_value(reference_port, "name") or "").strip()
+        names_other_output = any(
+            port is not reference_port and str(port_value(port, "name") or "").strip() == label
+            for port in outputs
+        )
+        if (
+            selected and label != selected and (not label or names_other_output)
+            and get_node("reference_product_direction") != "input"
+        ):
+            if isinstance(node, dict):
+                node["reference_product"] = selected
+            else:
+                setattr(node, "reference_product", selected)
+            changed = True
         for port in outputs:
             allocation_factor = port_value(port, "allocationFactor", "allocation_factor")
             allocation_basis = port_value(port, "allocationBasis", "allocation_basis")
@@ -652,6 +673,8 @@ def canonicalize_value_for_hash(value: Any) -> Any:
     if isinstance(value, dict):
         sanitized: dict[str, Any] = {}
         for key in sorted(value.keys()):
+            if key == "metadata" and value[key] is None and "flowUuid" in value:
+                continue
             if key in _UI_HASH_NOISE_KEYS:
                 continue
             sanitized[key] = canonicalize_value_for_hash(value[key])

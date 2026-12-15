@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..schemas import HybridGraph
+from ..schemas import HybridGraph, normalize_flow_semantic
+from .graph_contract import find_declared_reference_product_port
 
 
 def _target_port_id(edge: Any) -> str:
@@ -16,7 +17,11 @@ def _target_port_id(edge: Any) -> str:
     return ""
 
 
-def collect_unlinked_positive_technosphere_inputs(graph: HybridGraph) -> list[dict[str, Any]]:
+def collect_unlinked_positive_technosphere_inputs(
+    graph: HybridGraph,
+    *,
+    flow_type_by_uuid: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
     """Report foreground demands omitted from the process/provider graph."""
     linked_inputs = {
         (str(edge.toNode), _target_port_id(edge))
@@ -27,11 +32,21 @@ def collect_unlinked_positive_technosphere_inputs(graph: HybridGraph) -> list[di
     for node in graph.nodes:
         if node.hidden or node.node_kind == "lci_dataset":
             continue
+        reference = find_declared_reference_product_port(
+            node, [port for port in node.outputs + node.inputs if port.isProduct and port.type != "biosphere"],
+        )
         for port in node.inputs:
             if port.type == "biosphere" or float(port.amount or 0) <= 0:
                 continue
             if (str(node.id), str(port.id)) in linked_inputs:
                 continue
+            if port is reference and port.direction == "input":
+                metadata = port.metadata or {}
+                subtype = normalize_flow_semantic(metadata.get("flow_subtype") or metadata.get("flowSubtype"))
+                flow_type = subtype or normalize_flow_semantic((flow_type_by_uuid or {}).get(port.flowUuid))
+                if flow_type in {"waste", "waste_flow"}:
+                    # The reference input represents the service this process supplies.
+                    continue
             issues.append({
                 "code": "UNLINKED_POSITIVE_TECHNOSPHERE_INPUT",
                 "message": "Positive technosphere input has no foreground or background provider and was omitted from upstream inventory.",

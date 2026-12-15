@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import zlib
 from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy.orm import Session
 
-from ..lci_vector_codec import unpack_lci_flow_key_ids, unpack_lci_vector
+from ..lci_vector_codec import checksum_lci_vector, sum_lci_exchanges, unpack_lci_flow_key_ids, unpack_lci_vector
 from ..models import FlowRecord, LciBiosphereFlowKey, LciProcessVector, LciVectorAxis, ReferenceProcess, UnitDefinition
 from ..schemas import FlowPort, HybridGraph
 
@@ -26,6 +27,18 @@ class ExpandedLciGraph:
     expanded_port_count: int
     missing_vectors: list[str]
     provenance: list[dict[str, Any]]
+
+
+def lci_reference_scale(db: Session, node: Any, process: ReferenceProcess | None) -> dict[str, Any]:
+    """Scale a dataset inventory to the reference output represented on the canvas."""
+    demand, unit = _resolve_node_reference_demand(node)
+    reference, reference_unit = _resolve_process_reference(process)
+    converted = _convert_unit_amount(db, demand, unit, reference_unit)
+    return {
+        "demand_amount": demand, "demand_unit": unit,
+        "reference_amount": reference, "reference_unit": reference_unit,
+        "scale": converted / abs(reference or 1.0),
+    }
 
 
 def expand_graph_lci_inventory(db: Session, graph: Any) -> ExpandedLciInventory:
@@ -57,10 +70,8 @@ def expand_graph_lci_inventory(db: Session, graph: Any) -> ExpandedLciInventory:
             missing_vectors.append(process_uuid)
             continue
         process = processes.get(process_uuid)
-        demand_amount, demand_unit = _resolve_node_reference_demand(node)
-        ref_amount, ref_unit = _resolve_process_reference(process)
-        demand_in_ref_unit = _convert_unit_amount(db, demand_amount, demand_unit, ref_unit)
-        scale = demand_in_ref_unit / abs(ref_amount or 1.0)
+        basis = lci_reference_scale(db, node, process)
+        scale = basis["scale"]
 
         for flow_key_id, amount in vector.items():
             inventory[flow_key_id] = inventory.get(flow_key_id, 0.0) + amount * scale
@@ -68,16 +79,101 @@ def expand_graph_lci_inventory(db: Session, graph: Any) -> ExpandedLciInventory:
             {
                 "process_uuid": process_uuid,
                 "node_id": _get_value(node, "id"),
-                "demand_amount": demand_amount,
-                "demand_unit": demand_unit,
-                "reference_amount": ref_amount,
-                "reference_unit": ref_unit,
-                "scale": scale,
+                **basis,
                 "nnz": len(vector),
             }
         )
 
     return ExpandedLciInventory(inventory=inventory, provenance=provenance, missing_vectors=missing_vectors)
+
+
+def has_embedded_lci_vector(node: Any) -> bool:
+    prefix = f"lci-vector::{node.id}::"
+    return any(port.type == "biosphere" and str(port.id).startswith(prefix)
+               for port in [*node.inputs, *node.outputs])
+
+
+def linked_inventory_revisions(db: Session, graph: HybridGraph) -> dict[str, dict]:
+    """Record linked inventory identity without copying vector blobs into the model."""
+    ids = {
+        n.process_uuid for n in graph.nodes
+        if n.node_kind == "lci_dataset" and _is_vector_backed_process_uuid(n.process_uuid)
+        and not has_embedded_lci_vector(n)
+    }
+    if not ids:
+        return {}
+    rows = db.query(
+        LciProcessVector.process_uuid, LciProcessVector.source, LciProcessVector.source_package_version,
+        LciProcessVector.checksum, ReferenceProcess,
+    ).outerjoin(ReferenceProcess, ReferenceProcess.process_uuid == LciProcessVector.process_uuid).filter(
+        LciProcessVector.process_uuid.in_(ids)
+    )
+    revisions = {key: {"missing": True} for key in ids}
+    for key, source, version, checksum, process in rows:
+        amount, unit = _resolve_process_reference(process)
+        revisions[key] = {"source": source, "version": version, "checksum": checksum,
+                          "reference_amount": amount, "reference_unit": unit}
+    return revisions
+
+
+def bind_linked_inventory(db: Session, graph: HybridGraph) -> None:
+    revisions = linked_inventory_revisions(db, graph)
+    if revisions:
+        graph.metadata["lci_vector_revisions"] = revisions
+    else:
+        graph.metadata.pop("lci_vector_revisions", None)
+
+
+def linked_inventory_changed(db: Session, graph: HybridGraph) -> bool:
+    saved = graph.metadata.get("lci_vector_revisions")
+    if not isinstance(saved, dict):
+        return False
+    current = linked_inventory_revisions(db, graph)
+    return any(key in saved and saved[key] != revision for key, revision in current.items())
+
+
+class InventoryIntegrityError(ValueError):
+    code: str
+    details: dict[str, Any]
+
+
+class InvalidInventoryVector(InventoryIntegrityError):
+    code = "LCI_VECTOR_INVALID"
+
+    def __init__(self, process_uuid: str):
+        self.details = {"process_uuids": [process_uuid]}
+        super().__init__(f"过程 {process_uuid} 的背景清单索引或数量数据不完整，请重新导入对应清单。")
+
+
+class InventoryChecksumMismatch(InventoryIntegrityError):
+    code = "LCI_VECTOR_CHECKSUM_MISMATCH"
+
+    def __init__(self, process_uuid: str):
+        self.details = {"process_uuids": [process_uuid]}
+        super().__init__(f"过程 {process_uuid} 的背景清单内容与校验值不符，请重新导入对应清单。")
+
+
+class MissingInventoryFlowKeys(InventoryIntegrityError):
+    code = "LCI_FLOW_KEYS_MISSING"
+
+    def __init__(self, missing: set[int]):
+        self.ids = sorted(missing)
+        self.details = {"flow_key_ids": self.ids[:100]}
+        super().__init__(f"背景清单缺少 {len(missing)} 个基本流映射，请恢复对应清单的流索引。")
+
+
+def load_inventory_flow_keys(db: Session, ids: list[int]) -> dict[int, LciBiosphereFlowKey]:
+    """An unresolved vector entry is missing inventory, not a zero emission."""
+    if not ids:
+        return {}
+    rows = {
+        int(row.flow_key_id): row
+        for row in db.query(LciBiosphereFlowKey).filter(LciBiosphereFlowKey.flow_key_id.in_(ids))
+    }
+    missing = set(ids).difference(rows)
+    if missing:
+        raise MissingInventoryFlowKeys(missing)
+    return rows
 
 
 def expand_lci_vectors_into_graph(db: Session, graph: HybridGraph) -> ExpandedLciGraph:
@@ -88,6 +184,7 @@ def expand_lci_vectors_into_graph(db: Session, graph: HybridGraph) -> ExpandedLc
             node.process_uuid
             for node in expanded_graph.nodes
             if node.node_kind == "lci_dataset" and _is_vector_backed_process_uuid(node.process_uuid)
+            and not has_embedded_lci_vector(node)
         }
     )
     vectors = load_process_vectors(db, process_uuids)
@@ -96,12 +193,7 @@ def expand_lci_vectors_into_graph(db: Session, graph: HybridGraph) -> ExpandedLc
         for row in db.query(ReferenceProcess).filter(ReferenceProcess.process_uuid.in_(process_uuids)).all()
     } if process_uuids else {}
     needed_flow_key_ids = sorted({flow_key_id for vector in vectors.values() for flow_key_id in vector})
-    flow_key_rows = {
-        int(row.flow_key_id): row
-        for row in db.query(LciBiosphereFlowKey)
-        .filter(LciBiosphereFlowKey.flow_key_id.in_(needed_flow_key_ids))
-        .all()
-    } if needed_flow_key_ids else {}
+    flow_key_rows = load_inventory_flow_keys(db, needed_flow_key_ids)
     flow_rows = {
         row.flow_uuid: row
         for row in db.query(FlowRecord).filter(FlowRecord.flow_uuid.in_([row.flow_uuid for row in flow_key_rows.values()])).all()
@@ -113,7 +205,8 @@ def expand_lci_vectors_into_graph(db: Session, graph: HybridGraph) -> ExpandedLc
     provenance: list[dict[str, Any]] = []
 
     for node in expanded_graph.nodes:
-        if node.node_kind != "lci_dataset" or not _is_vector_backed_process_uuid(node.process_uuid):
+        if (node.node_kind != "lci_dataset" or not _is_vector_backed_process_uuid(node.process_uuid)
+                or has_embedded_lci_vector(node)):
             continue
         has_existing_biosphere = any(
             str(port.type or "") == "biosphere"
@@ -126,15 +219,10 @@ def expand_lci_vectors_into_graph(db: Session, graph: HybridGraph) -> ExpandedLc
             continue
 
         process = processes.get(node.process_uuid)
-        demand_amount, demand_unit = _resolve_node_reference_demand(node)
-        ref_amount, ref_unit = _resolve_process_reference(process)
-        demand_in_ref_unit = _convert_unit_amount(db, demand_amount, demand_unit, ref_unit)
-        scale = demand_in_ref_unit / abs(ref_amount or 1.0)
+        scale = lci_reference_scale(db, node, process)["scale"]
 
         for flow_key_id, amount in sorted(vector.items()):
-            flow_key = flow_key_rows.get(flow_key_id)
-            if flow_key is None:
-                continue
+            flow_key = flow_key_rows[flow_key_id]
             flow = flow_rows.get(flow_key.flow_uuid)
             direction = "input" if flow_key.direction == "input" else "output"
             port = FlowPort(
@@ -193,47 +281,54 @@ def load_process_vectors(db: Session, process_uuids: list[str]) -> dict[str, dic
     axis_ids = sorted({int(row.axis_id) for row in rows if row.axis_id is not None})
     if axis_ids:
         for axis in db.query(LciVectorAxis).filter(LciVectorAxis.axis_id.in_(axis_ids)).all():
-            flow_key_ids = unpack_lci_flow_key_ids(
-                flow_key_ids_blob=axis.flow_key_ids_blob,
-                nnz=axis.nnz,
-                compression=axis.compression,
-            )
+            try:
+                flow_key_ids = unpack_lci_flow_key_ids(
+                    flow_key_ids_blob=axis.flow_key_ids_blob,
+                    nnz=axis.nnz,
+                    compression=axis.compression,
+                )
+            except (ValueError, zlib.error) as exc:
+                owner = next(row for row in rows if row.axis_id == axis.axis_id)
+                raise InvalidInventoryVector(owner.process_uuid) from exc
             axes[int(axis.axis_id)] = flow_key_ids
 
     result: dict[str, dict[int, float]] = {}
     for row in rows:
-        if row.axis_id is not None:
-            flow_key_ids = axes.get(int(row.axis_id))
-            if flow_key_ids is None:
-                continue
-            if row.flow_key_ids_blob is None:
+        try:
+            if row.axis_id is not None:
+                flow_key_ids = axes.get(int(row.axis_id))
+                if flow_key_ids is None or len(flow_key_ids) != row.nnz:
+                    raise InvalidInventoryVector(row.process_uuid)
+                if row.flow_key_ids_blob is not None:
+                    inline = unpack_lci_flow_key_ids(
+                        flow_key_ids_blob=row.flow_key_ids_blob, nnz=row.nnz, compression=row.compression,
+                    )
+                    if inline != flow_key_ids:
+                        raise InvalidInventoryVector(row.process_uuid)
                 amounts = _unpack_amounts_only(row.amounts_blob, row.nnz, row.compression)
             else:
-                _, amounts = unpack_lci_vector(
+                if row.flow_key_ids_blob is None:
+                    raise InvalidInventoryVector(row.process_uuid)
+                flow_key_ids, amounts = unpack_lci_vector(
                     flow_key_ids_blob=row.flow_key_ids_blob,
                     amounts_blob=row.amounts_blob,
                     nnz=row.nnz,
                     compression=row.compression,
                 )
-        else:
-            if row.flow_key_ids_blob is None:
-                continue
-            flow_key_ids, amounts = unpack_lci_vector(
-                flow_key_ids_blob=row.flow_key_ids_blob,
-                amounts_blob=row.amounts_blob,
-                nnz=row.nnz,
-                compression=row.compression,
-            )
-        result[row.process_uuid] = dict(zip(flow_key_ids, amounts))
+        except InvalidInventoryVector:
+            raise
+        except (ValueError, zlib.error) as exc:
+            raise InvalidInventoryVector(row.process_uuid) from exc
+        # The importer hashes the original ordered entries, before duplicate keys are merged.
+        expected = (row.checksum or "").strip().lower()
+        if expected and checksum_lci_vector(flow_key_ids, amounts) != expected:
+            raise InventoryChecksumMismatch(row.process_uuid)
+        result[row.process_uuid] = sum_lci_exchanges(flow_key_ids, amounts)
     return result
 
 
 def _unpack_amounts_only(amounts_blob: bytes, nnz: int, compression: str) -> list[float]:
-    # Reuse the vector codec by pairing the amounts with a temporary zero axis.
-    # Axis-backed vectors are not written by the current importer, but this keeps
-    # the runtime tolerant if a future importer starts using lci_vector_axes.
     from array import array
-    import zlib
 
     if compression == "zlib":
         raw = zlib.decompress(amounts_blob)
@@ -296,20 +391,12 @@ def top_process_vector_exchanges(
     if not vector:
         return 0, []
 
-    flow_key_ids = list(vector.keys())
-    flow_key_rows = {
-        int(row.flow_key_id): row
-        for row in db.query(LciBiosphereFlowKey)
-        .filter(LciBiosphereFlowKey.flow_key_id.in_(flow_key_ids))
-        .all()
-    }
+    flow_key_rows = load_inventory_flow_keys(db, list(vector))
     normalized_direction = direction if direction in {"input", "output"} else None
     search_text = str(q or "").strip().lower()
     candidates: list[tuple[int, float]] = []
     for flow_key_id, amount in vector.items():
-        flow_key = flow_key_rows.get(flow_key_id)
-        if flow_key is None:
-            continue
+        flow_key = flow_key_rows[flow_key_id]
         row_direction = "input" if str(flow_key.direction or "").lower() == "input" else "output"
         if normalized_direction is not None and row_direction != normalized_direction:
             continue

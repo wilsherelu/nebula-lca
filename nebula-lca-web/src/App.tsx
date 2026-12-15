@@ -4,6 +4,8 @@ import {
   assessCalculationCoverage,
   classifyRunEndpointFailure,
   formatCalculationCoverageNotice,
+  readProductIndicatorValue,
+  targetQuantityInProductUnits,
 } from "./services/calculationPresentation";
 import {
   findClimateChangeIndicatorIndex,
@@ -20,12 +22,12 @@ import { FlowBalanceDialog } from "./components/Inspector/FlowBalanceDialog";
 import { InspectorPanel } from "./components/Inspector/InspectorPanel";
 import { PtsPortEditorDialog } from "./components/Inspector/PtsPortEditorDialog";
 import { PtsVersionHistoryDialog } from "./components/Inspector/PtsVersionHistoryDialog";
-import { NodeCreatorDrawer } from "./components/NodePalette/NodeCreatorDrawer";
+import { ReactFlowProvider } from "@xyflow/react";
 import { NodePalette } from "./components/NodePalette/NodePalette";
 import { UnitProcessImportDialog } from "./components/NodePalette/UnitProcessImportDialog";
-import { ProjectManagement, type CreateProjectForm, type SourcePolicy, type TidasRepairTarget } from "./components/ProjectManagement/ProjectManagement";
-import type { LcaGraphPayload } from "./model/exchange";
-import type { FlowPort, LcaNodeKind, ProcessMode } from "./model/node";
+import { ProjectManagement, projectMetadataPayload, type CreateProjectForm, type SourcePolicy, type TidasRepairTarget } from "./components/ProjectManagement/ProjectManagement";
+import { portsForDirection, type LcaGraphPayload } from "./model/exchange";
+import { usesManualAllocation, type FlowPort, type LcaNodeKind, type ProcessMode } from "./model/node";
 import {
   buildEditorHandoffReturnUrl,
   buildEditorHandoffSearch,
@@ -172,6 +174,7 @@ type PtsPortsResponse = {
 type ProjectResponse = {
   project_id: string;
   name: string;
+  functional_unit?: string | null;
   created_at: string;
   latest_version: number | null;
   latest_version_created_at: string | null;
@@ -192,6 +195,7 @@ type RunResponse = {
 };
 
 type ProductResultRow = {
+  resultColumn: number;
   productKey: string;
   viewKey: string;
   matchKey: string;
@@ -219,7 +223,7 @@ type IndicatorDisplayRow = {
   method: string;
   name: string;
   unit: string;
-  selectedValue: number;
+  selectedValue: number | null;
 };
 
 type UnitDefinitionRow = {
@@ -293,6 +297,7 @@ type ProjectTargetProductConfig = {
   flowUuid: string;
   quantityMode: ProjectTargetQuantityMode;
   quantity: number;
+  unit?: string;
 };
 
 const API_BASE = getApiBase();
@@ -440,6 +445,20 @@ const parseFunctionalUnitQuantity = (functionalUnit: string): number => {
   return parseTargetProductQuantity(match[1] ?? "1");
 };
 
+const resolveFunctionalTargetUnit = (
+  functionalUnit: string,
+  metadata: unknown,
+  unitDefinitions: readonly UnitDefinitionRow[],
+  productUnit?: string,
+): string => {
+  if (metadata && typeof metadata === "object" && "unit" in metadata && typeof metadata.unit === "string" && metadata.unit.trim()) {
+    return metadata.unit.trim();
+  }
+  const token = functionalUnit.trim().match(/^\d+(?:\.\d+)?\s+(\S+)/)?.[1] ?? "";
+  // Older projects use free text here. A product name alone does not establish a unit.
+  return token === productUnit || unitDefinitions.some((row) => row.unit_name === token) ? token : "";
+};
+
 const readProjectTargetProductConfig = (graph?: LcaGraphPayload | null): ProjectTargetProductConfig | null => {
   const metadata = (graph?.metadata as { project_preferences?: { target_product?: Record<string, unknown> } } | undefined)
     ?.project_preferences;
@@ -451,6 +470,7 @@ const readProjectTargetProductConfig = (graph?: LcaGraphPayload | null): Project
   const flowUuid = String(raw.flow_uuid ?? raw.flowUuid ?? "").trim();
   const legacyProductKey = String(raw.product_key ?? raw.productKey ?? "").trim();
   const quantityRaw = Number(raw.quantity ?? 1);
+  const unit = String(raw.unit ?? raw.quantity_unit ?? raw.quantityUnit ?? "").trim() || undefined;
   const quantityModeRaw = String(raw.quantity_mode ?? raw.quantityMode ?? (raw.lock_to_functional_unit ? "functional_unit" : "custom")).trim();
   const quantityMode: ProjectTargetQuantityMode = quantityModeRaw === "functional_unit" ? "functional_unit" : "custom";
   if (!processUuid || !flowUuid) {
@@ -466,6 +486,7 @@ const readProjectTargetProductConfig = (graph?: LcaGraphPayload | null): Project
       flowUuid: legacyFlowUuid,
       quantityMode,
       quantity: Number.isFinite(quantityRaw) && quantityRaw > 0 ? quantityRaw : 1,
+      unit,
     };
   }
   if (!processUuid || !flowUuid) {
@@ -476,6 +497,7 @@ const readProjectTargetProductConfig = (graph?: LcaGraphPayload | null): Project
     flowUuid,
     quantityMode,
     quantity: Number.isFinite(quantityRaw) && quantityRaw > 0 ? quantityRaw : 1,
+    unit,
   };
 };
 
@@ -527,6 +549,7 @@ const applyProjectTargetProductConfig = (
       quantity_mode: config.quantityMode,
       lock_to_functional_unit: config.quantityMode === "functional_unit",
       quantity: config.quantity,
+      ...(config.unit ? { unit: config.unit } : {}),
     };
   } else {
     delete projectPreferences.target_product;
@@ -1000,8 +1023,9 @@ export const normalizeGraphPayload = (graph: LcaGraphPayload): LcaGraphPayload =
       });
     return {
       ...node,
-      inputs: normalizePorts(node.inputs ?? []),
-      outputs: normalizePorts(node.outputs ?? []),
+      inputs: normalizePorts(portsForDirection(node, "input")),
+      outputs: normalizePorts(portsForDirection(node, "output")),
+      ...(node.emissions ? { emissions: [] } : {}),
     };
   };
 
@@ -1583,6 +1607,7 @@ const getUnitProcessProductUnitGroupIssues = (graph: LcaGraphPayload): string[] 
     }
     const manualFactors = productOutputs.map((port) => Number(port.allocationFactor));
     const hasCompleteManualFactors =
+      productOutputs.every((port) => usesManualAllocation(port) && port.allocationFactor != null) &&
       manualFactors.every((value) => Number.isFinite(value) && value >= 0) &&
       Math.abs(manualFactors.reduce((sum, value) => sum + value, 0) - 1) <= 0.01;
     if (hasCompleteManualFactors) {
@@ -1771,7 +1796,9 @@ const toProjectIntegritySummary = (payload: { project_integrity?: Record<string,
     if (!item || typeof item !== "object") {
       return [];
     }
-    const obj = item as Record<string, unknown>;
+    const issue = item as Record<string, unknown>;
+    const details = issue.details && typeof issue.details === "object" ? issue.details : {};
+    const obj = { ...issue, ...details };
     return [{
       kind: String(obj.kind ?? "").trim(),
       reason: String(obj.reason ?? "").trim(),
@@ -1898,6 +1925,11 @@ const formatApiError = (raw: unknown): string => {
       detail?: { code?: string; message?: string; violations?: Array<Record<string, unknown>>; evidence?: Array<Record<string, unknown>> };
     };
     const payload = parsed.detail && typeof parsed.detail === "object" ? parsed.detail : parsed;
+    if (payload.code === "EXCHANGE_AMOUNT_REQUIRED") {
+      const fields = (payload.evidence ?? []).slice(0, 3).map((entry) =>
+        `${entry.node_name ?? entry.node_id} · ${entry.port_name ?? entry.port_id}`);
+      return `请先填写交换量${fields.length ? "（" + fields.join("、") + "）" : ""}。确定没有交换时请填 0。`;
+    }
     if (payload.code === "AMBIGUOUS_PTS_OUTPUT_PRODUCER") {
       return "请为该外部输出端口指定来源过程（存在同 flowUuid 多生产者冲突）。";
     }
@@ -1922,7 +1954,7 @@ const formatApiError = (raw: unknown): string => {
       return "市场过程输入重复：同一 flow 下，来源过程不能重复连接到同一市场端口。";
     }
     if (payload.code === "NON_PRODUCT_INPUT_MULTI_PRODUCT_SOURCE") {
-      return "非产品输入端口不允许多个产品来源：请改用市场过程进行汇聚。";
+      return "同一输入端口只能连接一个产品来源。请将不同来源连到不同输入端口，或先删除原连线再更换来源。";
     }
     if (payload.code === "PTS_PUBLISHED_ARTIFACT_REQUIRED_FOR_MAIN_GRAPH_SAVE") {
       const evidenceText = formatPtsPublishedArtifactEvidence(parsed);
@@ -2098,6 +2130,7 @@ const getPtsMarketSupplierCoverageIssues = (ptsGraph: LcaGraphPayload | null, ui
 
 export default function App() {
   const functionalUnit = useLcaGraphStore((state) => state.functionalUnit);
+  const functionalUnitMetadata = useLcaGraphStore((state) => state.sourceMetadata.functional_unit);
   const nodes = useLcaGraphStore((state) => state.nodes);
   const edges = useLcaGraphStore((state) => state.edges);
   const viewport = useLcaGraphStore((state) => state.viewport);
@@ -2110,9 +2143,7 @@ export default function App() {
   const repairRootEdgeHandles = useLcaGraphStore((state) => state.rebindRootEdgeHandles);
   const autoConnectByUuid = useLcaGraphStore((state) => state.autoConnectByUuid);
   const connectionHint = useLcaGraphStore((state) => state.connectionHint);
-  const connectionFix = useLcaGraphStore((state) => state.connectionFix);
   const clearConnectionHint = useLcaGraphStore((state) => state.clearConnectionHint);
-  const applyConnectionFix = useLcaGraphStore((state) => state.applyConnectionFix);
   const goToParentCanvas = useLcaGraphStore((state) => state.goToParentCanvas);
   const activeCanvasKind = useLcaGraphStore((state) => state.activeCanvasKind);
   const activeCanvasId = useLcaGraphStore((state) => state.activeCanvasId);
@@ -2253,15 +2284,24 @@ export default function App() {
   const [selectedProductKey, setSelectedProductKey] = useState("");
   const [targetProductQuantityMode, setTargetProductQuantityMode] = useState<ProjectTargetQuantityMode>("custom");
   const [targetProductQuantity, setTargetProductQuantity] = useState("1");
+  const [targetProductUnit, setTargetProductUnit] = useState("");
   const [targetProductDraftKey, setTargetProductDraftKey] = useState("");
   const [targetProductDraftQuantityMode, setTargetProductDraftQuantityMode] = useState<ProjectTargetQuantityMode>("custom");
   const [targetProductDraftQuantity, setTargetProductDraftQuantity] = useState("1");
+  const [targetProductDraftUnit, setTargetProductDraftUnit] = useState("");
   const [resultProductViewKey, setResultProductViewKey] = useState("");
   const [resultProductViewMode, setResultProductViewMode] = useState<ResultProductViewMode>("target_total");
   const [expandedResultProcesses, setExpandedResultProcesses] = useState<string[]>([]);
   const [hydrated, setHydrated] = useState(false);
   const [ptsCanvasLoading, setPtsCanvasLoading] = useState(false);
   const [unitDefinitions, setUnitDefinitions] = useState<UnitDefinitionRow[]>([]);
+  const unitFactorMap = useMemo(() => {
+    const map = new Map<string, number>();
+    unitDefinitions.forEach((row) => {
+      map.set(`${row.unit_group}::${row.unit_name}`, Number(row.factor_to_reference || 0));
+    });
+    return map;
+  }, [unitDefinitions]);
   const [resultUnitMode, setResultUnitMode] = useState<ResultUnitMode>("defined");
   const [versionTraveling, setVersionTraveling] = useState(false);
   const [appMode, setAppMode] = useState<AppMode>("management");
@@ -2316,21 +2356,19 @@ export default function App() {
   const ptsDraftInitializedRef = useRef<Record<string, true>>({});
   const loadPerformanceSpanCounterRef = useRef(0);
   const activeProjectLoadTokenRef = useRef(0);
+  const currentTargetProductConfig = useMemo<ProjectTargetProductConfig | null>(() => {
+    if (!selectedProductKey) return null;
+    const [processUuid = "", flowUuid = ""] = selectedProductKey.split("::");
+    return {
+      processUuid, flowUuid, quantityMode: targetProductQuantityMode,
+      quantity: parseTargetProductQuantity(targetProductQuantity), unit: targetProductUnit || undefined,
+    };
+  }, [selectedProductKey, targetProductQuantityMode, targetProductQuantity, targetProductUnit]);
   const handoffCurrentFingerprint = useMemo(
     () => JSON.stringify(
-      applyProjectTargetProductConfig(
-        normalizeGraphPayload(exportGraph()),
-        selectedProductKey
-          ? {
-            processUuid: selectedProductKey.split("::")[0] ?? "",
-            flowUuid: selectedProductKey.split("::")[1] ?? "",
-            quantityMode: targetProductQuantityMode,
-            quantity: parseTargetProductQuantity(targetProductQuantity),
-          }
-          : null,
-      ),
+      applyProjectTargetProductConfig(normalizeGraphPayload(exportGraph()), currentTargetProductConfig),
     ),
-    [canvases, exportGraph, functionalUnit, selectedProductKey, targetProductQuantity, targetProductQuantityMode],
+    [canvases, exportGraph, functionalUnit, currentTargetProductConfig],
   );
 
   useEffect(() => {
@@ -2574,7 +2612,7 @@ export default function App() {
       ptsCanvasId: string;
       ptsUuid: string;
     },
-    options?: { includePortsPolicy?: boolean },
+    options?: { includePortsPolicy?: boolean; initializeOnly?: boolean },
   ) => {
     const ptsNode = canvases.root?.nodes.find(
       (node) => node.id === params.ptsNodeId && node.data.nodeKind === "pts_module",
@@ -2599,6 +2637,12 @@ export default function App() {
     if (shouldFetchExistingResource) {
       try {
         const resourceResp = await fetch(`${API_BASE}/pts/${encodeURIComponent(params.ptsUuid)}`);
+        // A root shell can have an empty local canvas until its draft is loaded.
+        // Never replace the stored graph just because the shell is empty.
+        if (options?.initializeOnly && resourceResp.status !== 404) {
+          if (!resourceResp.ok) throw new Error(`PTS lookup failed (${resourceResp.status})`);
+          return null;
+        }
         if (resourceResp.ok) {
           const payload = (await resourceResp.json()) as PtsResourceResponse;
           const shellNode = payload.shell_node ?? {};
@@ -2615,7 +2659,8 @@ export default function App() {
             baseShellOutputs = shellOutputs;
           }
         }
-      } catch {
+      } catch (error) {
+        if (options?.initializeOnly) throw error;
         // fall back to current root shell only when backend resource is not available yet
       }
     }
@@ -2678,6 +2723,7 @@ export default function App() {
   }, [buildPtsInternalGraphPayload, canvases.root, projectId]);
 
   const persistPtsResourceForNode = useCallback(async (params: {
+    initializeOnly?: boolean;
     ptsNodeId: string;
     ptsCanvasId: string;
     ptsUuid: string;
@@ -2685,7 +2731,10 @@ export default function App() {
     if (!projectId) {
       return;
     }
-    const requestBody = await buildPtsResourcePayloadForNode(params, { includePortsPolicy: true });
+    const requestBody = await buildPtsResourcePayloadForNode(params, {
+      includePortsPolicy: true,
+      initializeOnly: params.initializeOnly,
+    });
     if (!requestBody) {
       return;
     }
@@ -2911,6 +2960,7 @@ export default function App() {
     );
     setTargetProductQuantityMode(targetProductConfig?.quantityMode ?? "custom");
     setTargetProductQuantity(String(targetProductConfig?.quantity ?? 1));
+    setTargetProductUnit(targetProductConfig?.unit ?? "");
   }, []);
 
   const fetchLatestProjectGraph = useCallback(
@@ -2963,7 +3013,7 @@ export default function App() {
     async (
       targetProjectId: string,
       targetProjectName?: string,
-      options: { announceRestore?: boolean } = {},
+      options: { announceRestore?: boolean; createdProject?: ProjectResponse } = {},
     ) => {
       const loadToken = ++activeProjectLoadTokenRef.current;
       if (options.announceRestore !== false) {
@@ -3045,6 +3095,7 @@ export default function App() {
           setSelectedProductKey("");
           setTargetProductQuantityMode("custom");
           setTargetProductQuantity("1");
+          setTargetProductUnit("");
           setProjectId(latest.project_id);
           setProjectName(resolvedProjectName);
           setCurrentSourcePolicy(normalizeSourcePolicy(latest.source_policy));
@@ -3109,6 +3160,7 @@ export default function App() {
           setSelectedProductKey("");
           setTargetProductQuantityMode("custom");
           setTargetProductQuantity("1");
+          setTargetProductUnit("");
           setProjectId(targetProjectId);
           const resolvedDraftProjectName = String(targetProjectName ?? "").trim() || projects.find((item) => item.project_id === targetProjectId)?.name || targetProjectId;
           setProjectName(resolvedDraftProjectName);
@@ -3138,7 +3190,19 @@ export default function App() {
 
         ptsResourceHydrationRef.current = "";
         rootPtsProjectionHydrationRef.current = {};
-        const emptyGraph = { functionalUnit: "1 kg 对二甲苯", nodes: [], exchanges: [], metadata: {} };
+        let emptyProject = options.createdProject;
+        if (!emptyProject) {
+          const response = await fetch(`${API_BASE}/projects/${encodeURIComponent(targetProjectId)}`);
+          if (!response.ok) {
+            throw new Error(`load project metadata failed: ${response.status}`);
+          }
+          emptyProject = (await response.json()) as ProjectResponse;
+          if (loadToken !== activeProjectLoadTokenRef.current) {
+            closeFirstPaintReadySpan();
+            return null;
+          }
+        }
+        const emptyGraph = { functionalUnit: emptyProject.functional_unit ?? "", nodes: [], exchanges: [], metadata: {} };
         measureLoadPerformanceSync("project-load:import-root", () => {
           importGraphWithLoadKey(emptyGraph);
         });
@@ -3149,10 +3213,11 @@ export default function App() {
         setSelectedProductKey("");
         setTargetProductQuantityMode("custom");
         setTargetProductQuantity("1");
+        setTargetProductUnit("");
         setProjectId(targetProjectId);
-        const resolvedEmptyProjectName = String(targetProjectName ?? "").trim() || projects.find((item) => item.project_id === targetProjectId)?.name || targetProjectId;
+        const resolvedEmptyProjectName = String(targetProjectName ?? "").trim() || emptyProject.name || targetProjectId;
         setProjectName(resolvedEmptyProjectName);
-        setCurrentSourcePolicy(normalizeSourcePolicy(projects.find((item) => item.project_id === targetProjectId)?.source_policy));
+        setCurrentSourcePolicy(normalizeSourcePolicy(emptyProject.source_policy));
         setVersion("0");
         setRouteProjectVersion(null);
         setVersionTraveling(false);
@@ -3275,6 +3340,7 @@ export default function App() {
             );
             setTargetProductQuantityMode(targetProductConfig?.quantityMode ?? "custom");
             setTargetProductQuantity(String(targetProductConfig?.quantity ?? 1));
+            setTargetProductUnit(targetProductConfig?.unit ?? "");
           }
           setProjectId(payload.project_id);
           const resolvedProjectName =
@@ -3322,30 +3388,6 @@ export default function App() {
       }
     },
     [applyHandleValidationIssues, editorHandoff, importGraphWithLoadKey, projectName, projects],
-  );
-  const navigateVersion = useCallback(
-    (step: -1 | 1) => {
-      if (busy || !projectId) {
-        return;
-      }
-      const currentVersion = Number(version);
-      if (!Number.isFinite(currentVersion) || currentVersion < 1) {
-        return;
-      }
-      const targetVersion = currentVersion + step;
-      if (targetVersion < 1) {
-        setStatusText("已到最早版本。");
-        return;
-      }
-      const latestKnown = projects.find((item) => item.project_id === projectId)?.latest_version;
-      if (step > 0 && Number.isFinite(Number(latestKnown)) && targetVersion > Number(latestKnown)) {
-        setStatusText("已到最新版本。");
-        return;
-      }
-      const targetProjectName = projects.find((item) => item.project_id === projectId)?.name ?? projectName;
-      void loadProjectVersion(projectId, targetVersion, targetProjectName);
-    },
-    [busy, loadProjectVersion, projectId, projectName, projects, version],
   );
   const refreshProjects = useCallback(async (): Promise<ProjectResponse[]> => {
     const response = await fetch(`${API_BASE}/projects`);
@@ -3510,7 +3552,7 @@ export default function App() {
         return;
       }
       if (strictValidation && activeCanvasKind === "pts_internal") {
-        const ptsWarnings = getBalancedWarningsForCanvas(activeCanvasId);
+        const ptsWarnings = getBalancedWarningsForCanvas(activeCanvasId, unitFactorMap);
         if (ptsWarnings.length > 0) {
           const first = ptsWarnings[0];
           setStatusText(
@@ -3531,7 +3573,7 @@ export default function App() {
             `市场过程校验失败 ${marketWarnings.length} 项。示例：${first.nodeName}（${first.issues[0]}）。`,
           );
         }
-        const balancedWarnings = getBalancedWarnings();
+        const balancedWarnings = getBalancedWarnings(unitFactorMap);
         if (balancedWarnings.length > 0) {
           const first = balancedWarnings[0];
           nonBlockingWarnings.push(
@@ -3556,15 +3598,7 @@ export default function App() {
 
       repairRootEdgeHandles();
       let graph = applyProjectTargetProductConfig(
-        normalizeGraphPayload(exportGraph()),
-        selectedProductKey
-          ? {
-            processUuid: selectedProductKey.split("::")[0] ?? "",
-            flowUuid: selectedProductKey.split("::")[1] ?? "",
-            quantityMode: targetProductQuantityMode,
-            quantity: parseTargetProductQuantity(targetProductQuantity),
-          }
-          : null,
+        normalizeGraphPayload(exportGraph()), currentTargetProductConfig,
       );
       if (strictValidation) {
         const ptsOutputBindingIssues = getPtsOutputSourceBindingIssues(graph);
@@ -3709,6 +3743,7 @@ export default function App() {
       exportGraph,
       getBalancedWarningsForCanvas,
       getBalancedWarnings,
+      unitFactorMap,
       getMarketWarnings,
       loadProjectGraph,
       persistPtsResource,
@@ -3717,9 +3752,7 @@ export default function App() {
       projects,
       repairRootEdgeHandles,
       refreshProjects,
-      selectedProductKey,
-      targetProductQuantity,
-      targetProductQuantityMode,
+      currentTargetProductConfig,
       unitRepairRequired,
       versionTraveling,
     ],
@@ -3987,14 +4020,7 @@ export default function App() {
     repairRootEdgeHandles();
     const graph = prepareGraphForRun(
       selectGraphSnapshotForRun(exportGraph(), savedSnapshot),
-      selectedProductKey
-        ? {
-          processUuid: selectedProductKey.split("::")[0] ?? "",
-          flowUuid: selectedProductKey.split("::")[1] ?? "",
-          quantityMode: targetProductQuantityMode,
-          quantity: parseTargetProductQuantity(targetProductQuantity),
-        }
-        : null,
+      currentTargetProductConfig,
     );
     const nodesMissingProduct = (graph.nodes ?? [])
       .filter((node) => node.node_kind === "unit_process" && !String(node.process_uuid ?? "").startsWith("market_"))
@@ -4012,6 +4038,14 @@ export default function App() {
       setStatusText(
         `运行警告：存在 ${nodesMissingProduct.length} 个过程未定义产品，计算继续执行。可点击下方提示快速定位。`,
       );
+    }
+    const draft = graph.nodes.find(node =>
+      node.node_kind === "pts_module" && !node.pts_published_version && !node.pts_published_artifact_id);
+    if (draft) {
+      setStatusText(uiLanguage === "zh"
+        ? `请先进入 PTS「${draft.name}」补全并发布，再计算主图。`
+        : `Complete and publish PTS “${draft.name}” before calculating the main model.`);
+      return;
     }
     const ptsOutputBindingIssues = getPtsOutputSourceBindingIssues(graph);
     if (ptsOutputBindingIssues.length > 0) {
@@ -4049,7 +4083,7 @@ export default function App() {
       );
       return;
     }
-    const balancedWarnings = getBalancedWarnings();
+    const balancedWarnings = getBalancedWarnings(unitFactorMap);
     if (balancedWarnings.length > 0) {
       const first = balancedWarnings[0];
       setStatusText(
@@ -4117,7 +4151,7 @@ export default function App() {
     } finally {
       setBusy(false);
     }
-  }, [ecoinventLciaRuntimeAvailable, exportGraph, getBalancedWarnings, getMarketWarnings, lciaMethodSelection, projectId, refreshLciaMethodStatus, repairRootEdgeHandles, selectedProductKey, targetProductQuantity, targetProductQuantityMode, uiLanguage, version]);
+  }, [currentTargetProductConfig, ecoinventLciaRuntimeAvailable, exportGraph, getBalancedWarnings, getMarketWarnings, lciaMethodSelection, projectId, refreshLciaMethodStatus, repairRootEdgeHandles, uiLanguage, unitFactorMap, version]);
 
   const compileCurrentPts = useCallback(async (mode: "save_compile" | "publish") => {
     if (activeCanvasKind !== "pts_internal") {
@@ -4319,13 +4353,32 @@ export default function App() {
     uiLanguage,
   ]);
 
+  const emptyPtsDraft = activeCanvasKind === "pts_internal" && activeCanvas?.nodes.length === 0 &&
+    activeCanvas.edges.length === 0 && !activePtsNode?.data.ptsPublishedArtifactId &&
+    !activePtsNode?.data.ptsPublishedVersion;
+
   const saveCurrentPts = useCallback(async () => {
     if (activeCanvasKind !== "pts_internal") {
       setStatusText("仅在 PTS 编辑模式可执行保存。");
       return false;
     }
+    if (showPtsCanvasLoading || busy) return false;
+    if (emptyPtsDraft) {
+      // An empty module is editable but has no product to compile or publish.
+      setBusy(true);
+      try {
+        await persistPtsResource();
+        setStatusText(uiLanguage === "zh" ? "已保存空白 PTS 草稿。" : "Empty PTS draft saved.");
+        return true;
+      } catch (error) {
+        setStatusText(formatApiError(error));
+        return false;
+      } finally {
+        setBusy(false);
+      }
+    }
     return compileCurrentPts("publish");
-  }, [activeCanvasKind, compileCurrentPts, setStatusText]);
+  }, [activeCanvasKind, busy, compileCurrentPts, emptyPtsDraft, persistPtsResource, showPtsCanvasLoading, uiLanguage]);
 
   // 开源版先隐藏版本历史入口，后续可直接恢复顶部按钮。
   const openPtsHistory = useCallback(async () => {
@@ -4367,7 +4420,7 @@ export default function App() {
       return;
     }
     try {
-      if (projectId && activePtsNode?.id && activePtsUuid) {
+      if (!emptyPtsDraft && projectId && activePtsNode?.id && activePtsUuid) {
         await refreshSingleRootPtsProjectionFromBackend(activePtsNode.id, activePtsUuid, projectId, {
           rebindEdges: true,
         });
@@ -4377,7 +4430,7 @@ export default function App() {
       return;
     }
     goToParentCanvas();
-  }, [activePtsNode?.id, activePtsUuid, goToParentCanvas, projectId, refreshSingleRootPtsProjectionFromBackend, saveCurrentPts]);
+  }, [activePtsNode?.id, activePtsUuid, emptyPtsDraft, goToParentCanvas, projectId, refreshSingleRootPtsProjectionFromBackend, saveCurrentPts]);
 
   useEffect(() => {
     if (!pendingPtsCompileNodeId) {
@@ -4576,7 +4629,7 @@ export default function App() {
       const response = await fetch(`${API_BASE}/projects`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, source_policy: form.sourcePolicy }),
+        body: JSON.stringify(projectMetadataPayload(form)),
       });
       if (!response.ok) {
         throw new Error(await response.text());
@@ -4589,7 +4642,7 @@ export default function App() {
         // ignore
       }
       await refreshProjects();
-      await loadProjectGraph(created.project_id, created.name);
+      await loadProjectGraph(created.project_id, created.name, { createdProject: created });
       setCurrentSourcePolicy(normalizeSourcePolicy(created.source_policy ?? form.sourcePolicy));
       setAppMode("editor");
       setStatusText(`已创建项目: ${created.name}`);
@@ -4667,14 +4720,6 @@ export default function App() {
     })();
   }, [loadUnits, unitDefinitions.length]);
 
-  const unitFactorMap = useMemo(() => {
-    const map = new Map<string, number>();
-    unitDefinitions.forEach((row) => {
-      map.set(`${row.unit_group}::${row.unit_name}`, Number(row.factor_to_reference || 0));
-    });
-    return map;
-  }, [unitDefinitions]);
-
   const referenceUnitByGroup = useMemo(() => {
     const map = new Map<string, string>();
     unitDefinitions.forEach((row) => {
@@ -4691,9 +4736,10 @@ export default function App() {
       unit: string,
       unitGroup?: string,
       flowDefault?: { unit?: string; unitGroup?: string; factor?: number },
-    ): { value: number; unitLabel: string } => {
+      mode = resultUnitMode,
+    ): { value: number; unit: string } => {
       if (!unit) {
-        return { value: rawValue, unitLabel: "kg CO2-eq / reference unit" };
+        return { value: rawValue, unit: "reference unit" };
       }
       const flowDefaultUnit = String(flowDefault?.unit ?? "").trim();
       const flowDefaultUnitGroup = String(flowDefault?.unitGroup ?? "").trim();
@@ -4707,37 +4753,37 @@ export default function App() {
         Number.isFinite(flowDefaultFactor) &&
         flowDefaultFactor > 0
       ) {
-        if (resultUnitMode === "defined") {
+        if (mode === "defined") {
           return {
             value: rawValue / flowDefaultFactor,
-            unitLabel: `kg CO2-eq / ${unit}`,
+            unit,
           };
         }
         return {
           value: rawValue,
-          unitLabel: `kg CO2-eq / ${flowDefaultUnit}`,
+          unit: flowDefaultUnit,
         };
       }
-      if (resultUnitMode === "defined") {
-        return { value: rawValue, unitLabel: `kg CO2-eq / ${unit}` };
+      if (mode === "defined") {
+        return { value: rawValue, unit };
       }
       if (flowDefaultUnit && Number.isFinite(flowDefaultFactor) && flowDefaultFactor > 0) {
         return {
           value: rawValue * flowDefaultFactor,
-          unitLabel: `kg CO2-eq / ${flowDefaultUnit}`,
+          unit: flowDefaultUnit,
         };
       }
       const referenceUnit = unitGroup ? referenceUnitByGroup.get(unitGroup) : undefined;
       if (!unitGroup || !referenceUnit) {
-        return { value: rawValue, unitLabel: `kg CO2-eq / ${unit}` };
+        return { value: rawValue, unit };
       }
       const factor = unitFactorMap.get(`${unitGroup}::${unit}`);
       if (!factor || !Number.isFinite(factor) || factor <= 0) {
-        return { value: rawValue, unitLabel: `kg CO2-eq / ${referenceUnit}` };
+        return { value: rawValue, unit };
       }
       return {
         value: rawValue / factor,
-        unitLabel: `kg CO2-eq / ${referenceUnit}`,
+        unit: referenceUnit,
       };
     },
     [referenceUnitByGroup, resultUnitMode, unitFactorMap],
@@ -4803,6 +4849,7 @@ export default function App() {
         const response = await fetch(`${API_BASE}/pts/${encodeURIComponent(activePtsUuid)}`);
         if (response.status === 404) {
           await persistPtsResourceForNode({
+            initializeOnly: true,
             ptsNodeId: activePtsNode.id,
             ptsCanvasId: activeCanvasId,
             ptsUuid: activePtsUuid,
@@ -4871,6 +4918,7 @@ export default function App() {
           node.data.nodeKind !== "pts_module" ||
           !node.data.ptsUuid ||
           !node.data.ptsCanvasId ||
+          node.data.ptsPublishedVersion ||
           node.data.ptsPublishedArtifactId
         ) {
           return false;
@@ -4906,6 +4954,7 @@ export default function App() {
         ptsDraftInitInFlightRef.current[initKey] = true;
         try {
           await persistPtsResourceForNode({
+            initializeOnly: true,
             ptsNodeId: ptsNode.id,
             ptsCanvasId,
             ptsUuid,
@@ -4974,11 +5023,9 @@ export default function App() {
     if (!text) {
       return;
     }
-    if (!connectionFix) {
-      setStatusText(text);
-      clearConnectionHint();
-    }
-  }, [clearConnectionHint, connectionFix, connectionHint]);
+    setStatusText(text);
+    clearConnectionHint();
+  }, [clearConnectionHint, connectionHint]);
 
   useEffect(() => {
     if (hydratedRef.current) {
@@ -5063,17 +5110,7 @@ export default function App() {
         localStorage.setItem(
           draftKey(projectId),
           JSON.stringify(
-            applyProjectTargetProductConfig(
-              exportGraph(),
-              selectedProductKey
-                ? {
-                  processUuid: selectedProductKey.split("::")[0] ?? "",
-                  flowUuid: selectedProductKey.split("::")[1] ?? "",
-                  quantityMode: targetProductQuantityMode,
-                  quantity: parseTargetProductQuantity(targetProductQuantity),
-                }
-                : null,
-            ),
+            applyProjectTargetProductConfig(exportGraph(), currentTargetProductConfig),
           ),
         );
       } catch {
@@ -5089,9 +5126,7 @@ export default function App() {
     hydrated,
     nodes,
     projectId,
-    selectedProductKey,
-    targetProductQuantity,
-    targetProductQuantityMode,
+    currentTargetProductConfig,
     viewport,
   ]);
 
@@ -5117,6 +5152,7 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (appMode !== "editor" || !hydrated || busy || event.isComposing || document.querySelector("dialog[open]")) return;
       const isMac = navigator.platform.toUpperCase().includes("MAC");
       const hasPrimary = isMac ? event.metaKey : event.ctrlKey;
       if (!hasPrimary || event.altKey) {
@@ -5144,7 +5180,9 @@ export default function App() {
 
       event.preventDefault();
       event.stopPropagation();
-      navigateVersion(wantsUndo ? -1 : 1);
+      const editor = useLcaGraphStore.getState();
+      if (wantsUndo) editor.undoEdit();
+      else editor.redoEdit();
     };
 
     window.addEventListener("keydown", onKeyDown, true);
@@ -5153,18 +5191,7 @@ export default function App() {
       window.removeEventListener("keydown", onKeyDown, true);
       document.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [navigateVersion]);
-
-  useEffect(() => {
-    const onUndo = () => navigateVersion(-1);
-    const onRedo = () => navigateVersion(1);
-    window.addEventListener("nebula:history-undo", onUndo as EventListener);
-    window.addEventListener("nebula:history-redo", onRedo as EventListener);
-    return () => {
-      window.removeEventListener("nebula:history-undo", onUndo as EventListener);
-      window.removeEventListener("nebula:history-redo", onRedo as EventListener);
-    };
-  }, [navigateVersion]);
+  }, [appMode, hydrated, busy]);
 
   const runIssues = useMemo(() => {
     if (!lastRun) {
@@ -5406,6 +5433,7 @@ export default function App() {
       }
       const switchSnapshot = (unitMapSwitch ?? matchedRootPort?.unitGroupSwitch ?? null) as Record<string, unknown> | null;
       return {
+        resultColumn: idx,
         productKey,
         viewKey: productKey,
         matchKey: buildProjectTargetMatchKey(processUuid, productFlowKey),
@@ -5432,25 +5460,13 @@ export default function App() {
     }).filter((item) => foregroundProductProcessUuids.has(item.processUuid));
   }, [foregroundProductProcessUuids, lastRun, ptsResultContextByUuid, rootProductPortsByFlowUuid, rootProductPortsByMatchKey, rootProductPortByPortKey, uiLanguage]);
 
-  const effectiveTargetProductKey = useMemo(
-    () => selectedProductKey || productColumns[0]?.matchKey || "",
-    [productColumns, selectedProductKey],
-  );
-
-  const selectedProductIndex = useMemo(
-    () => {
-      const matchedIndex = productColumns.findIndex((item) => item.matchKey === effectiveTargetProductKey);
-      if (matchedIndex >= 0) {
-        return matchedIndex;
-      }
-      return productColumns.length > 0 ? 0 : -1;
-    },
-    [effectiveTargetProductKey, productColumns],
-  );
-  const selectedProduct = useMemo(
-    () => (selectedProductIndex >= 0 ? productColumns[selectedProductIndex] ?? undefined : undefined),
-    [productColumns, selectedProductIndex],
-  );
+  const selectedProduct = useMemo(() => {
+    if (!selectedProductKey) {
+      return productColumns[0];
+    }
+    const matches = productColumns.filter((item) => item.matchKey === selectedProductKey);
+    return matches.length === 1 ? matches[0] : undefined;
+  }, [productColumns, selectedProductKey]);
   const productDetailRow = useMemo(
     () => productColumns.find((item) => item.viewKey === productDetailViewKey) ?? null,
     [productColumns, productDetailViewKey],
@@ -5461,24 +5477,18 @@ export default function App() {
     }
     return parseTargetProductQuantity(targetProductQuantity);
   }, [functionalUnit, targetProductQuantity, targetProductQuantityMode]);
-  const viewedProductKey = useMemo(
-    () => resultProductViewKey || selectedProduct?.viewKey || productColumns[0]?.viewKey || "",
-    [productColumns, resultProductViewKey, selectedProduct?.viewKey],
-  );
-  const viewedProductIndex = useMemo(() => {
-    const matchedIndex = productColumns.findIndex((item) => item.viewKey === viewedProductKey);
-    if (matchedIndex >= 0) {
-      return matchedIndex;
-    }
-    return selectedProductIndex;
-  }, [productColumns, selectedProductIndex, viewedProductKey]);
+  const targetDisplayUnit = targetProductQuantityMode === "functional_unit"
+    ? resolveFunctionalTargetUnit(functionalUnit, functionalUnitMetadata, unitDefinitions, selectedProduct?.unit) || targetProductUnit
+    : targetProductUnit;
+  const targetQuantityInProductUnit = useMemo(() => selectedProduct
+    ? targetQuantityInProductUnits(targetProductQuantityValue, targetDisplayUnit, selectedProduct, unitFactorMap, referenceUnitByGroup)
+    : null, [selectedProduct, targetProductQuantityValue, targetDisplayUnit, unitFactorMap, referenceUnitByGroup]);
+  const targetUnitUnavailable = Boolean(selectedProduct && targetDisplayUnit && targetQuantityInProductUnit === null);
   const viewedProduct = useMemo(
-    () => (viewedProductIndex >= 0 ? productColumns[viewedProductIndex] ?? undefined : undefined),
-    [productColumns, viewedProductIndex],
-  );
-  const viewedProductQuantityValue = useMemo(
-    () => (resultProductViewMode === "target_total" ? targetProductQuantityValue : 1),
-    [resultProductViewMode, targetProductQuantityValue],
+    () => resultProductViewMode === "target_total"
+      ? selectedProduct
+      : productColumns.find((item) => item.viewKey === resultProductViewKey),
+    [productColumns, resultProductViewKey, resultProductViewMode, selectedProduct],
   );
   const runUsesEf31CfpView = lciaMethodSelection === "EF v3.1";
   const runProcessCount = useMemo(() => getRunProcessCount(lastRun), [lastRun]);
@@ -5497,9 +5507,6 @@ export default function App() {
         ? fallbackValuesRaw
         : [];
     const indicators = Array.isArray(index) ? index : [];
-    const denominatorUnit = viewedProduct
-      ? `${viewedProductQuantityValue} ${viewedProduct.unit || "unit"}`
-      : "reference unit";
     const rows: IndicatorDisplayRow[] = indicators.map((indicator, i) => {
       const obj = typeof indicator === "object" && indicator !== null ? (indicator as Record<string, unknown>) : {};
       const methodZh = String(obj.method_zh ?? "").trim();
@@ -5518,19 +5525,20 @@ export default function App() {
           : nameEn || nameZh || nameGeneric || `indicator_${i}`;
       const numeratorUnit = String(obj.indicator_unit ?? obj.unit ?? "").trim();
       const valueRaw = values[i];
-      const vector = Array.isArray(valueRaw)
-        ? valueRaw.map((v) => (typeof v === "number" ? v : Number(v ?? 0)))
-        : null;
-      const scalar = typeof valueRaw === "number" ? valueRaw : Number(valueRaw ?? 0);
-      const selectedValue = vector
-        ? usingProductValues && viewedProductIndex >= 0 && viewedProductIndex < vector.length
-          ? vector[viewedProductIndex]
-          : vector.reduce((sum, value) => sum + (Number.isFinite(value) ? value : 0), 0)
-        : scalar;
-      const normalizedValue = Number.isFinite(selectedValue) ? selectedValue : 0;
-      const displayValue = viewedProduct
+      const isTargetTotal = resultProductViewMode === "target_total";
+      const quantityInProductUnit = isTargetTotal ? targetQuantityInProductUnit : 1;
+      let selectedValue: number | null = null;
+      if (viewedProduct && usingProductValues && quantityInProductUnit !== null) {
+        selectedValue = readProductIndicatorValue(valueRaw, viewedProduct.resultColumn);
+      } else if (!viewedProduct && !usingProductValues) {
+        selectedValue = (Array.isArray(valueRaw) ? valueRaw : [valueRaw]).reduce((sum, value) => {
+          const numericValue = Number(value ?? 0);
+          return sum + (Number.isFinite(numericValue) ? numericValue : 0);
+        }, 0);
+      }
+      const display = viewedProduct && selectedValue !== null && quantityInProductUnit !== null
         ? toDisplayResultValueByUnit(
-          normalizedValue * viewedProductQuantityValue,
+          selectedValue * quantityInProductUnit,
           viewedProduct.unit,
           viewedProduct.unitGroup,
           {
@@ -5538,18 +5546,24 @@ export default function App() {
             unitGroup: viewedProduct.flowDefaultUnitGroup,
             factor: viewedProduct.resultFactorToFlowDefaultUnit,
           },
-        ).value
-        : normalizedValue;
+          isTargetTotal ? "defined" : undefined,
+        )
+        : { value: selectedValue, unit: "reference unit" };
+      const denominatorUnit = isTargetTotal && viewedProduct ? targetDisplayUnit || display.unit : display.unit;
+      const denominator = isTargetTotal && viewedProduct && targetProductQuantityValue !== 1
+        ? `${targetProductQuantityValue} ${denominatorUnit}`
+        : denominatorUnit;
       return {
         idx: i + 1,
         method,
         name,
-        unit: numeratorUnit ? `${numeratorUnit} / ${denominatorUnit}` : "-",
-        selectedValue: displayValue,
+        unit: numeratorUnit && selectedValue !== null ? `${numeratorUnit} / ${denominator}` : "-",
+        selectedValue: display.value,
       };
     });
     return rows;
-  }, [lastRun, toDisplayResultValueByUnit, uiLanguage, viewedProduct, viewedProductIndex, viewedProductQuantityValue]);
+  }, [lastRun, resultProductViewMode, targetDisplayUnit, targetProductQuantityValue, targetQuantityInProductUnit,
+    toDisplayResultValueByUnit, uiLanguage, viewedProduct]);
 
   const groupedIndicatorRows = useMemo(() => {
     const rows: Array<{ type: "group"; method: string } | ({ type: "row" } & IndicatorDisplayRow)> = [];
@@ -5576,7 +5590,8 @@ export default function App() {
         productFlowUuid: string;
         productName: string;
         isReferenceProduct: boolean;
-        value: number;
+        rawValue: number | null;
+        value: number | null;
         unitLabel: string;
       }>;
     }
@@ -5590,13 +5605,9 @@ export default function App() {
     if (climateIdx < 0 || climateIdx >= values.length) {
       return [];
     }
-    const row = values[climateIdx];
-    const vector = Array.isArray(row) ? row : [row];
-    return productColumns.map((product, idx) => {
-      const raw = vector[idx];
-      const value = typeof raw === "number" ? raw : Number(raw ?? 0);
-      const normalized = Number.isFinite(value) ? value : 0;
-      const display = toDisplayResultValueByUnit(normalized, product.unit, product.unitGroup, {
+    return productColumns.map((product) => {
+      const rawValue = readProductIndicatorValue(values[climateIdx], product.resultColumn);
+      const display = toDisplayResultValueByUnit(rawValue ?? 0, product.unit, product.unitGroup, {
         unit: product.flowDefaultUnit,
         unitGroup: product.flowDefaultUnitGroup,
         factor: product.resultFactorToFlowDefaultUnit,
@@ -5610,8 +5621,9 @@ export default function App() {
         productFlowUuid: product.productFlowUuid,
         productName: product.productName,
         isReferenceProduct: product.isReferenceProduct,
-        value: display.value,
-        unitLabel: display.unitLabel,
+        rawValue,
+        value: rawValue === null ? null : display.value,
+        unitLabel: `kg CO2-eq / ${display.unit}`,
       };
     });
   }, [lastRun, productColumns, toDisplayResultValueByUnit]);
@@ -5657,7 +5669,6 @@ export default function App() {
           ? i18n.handoffNew
           : i18n.handoffExisting
     : "";
-  const connectionHintLevel = useMemo(() => detectMessageLevel(connectionHint ?? ""), [connectionHint]);
   const formatProjectIntegrityIssue = useCallback(
     (issue: ProjectIntegrityIssue) => {
       if (issue.kind === "pts_publication") {
@@ -5741,52 +5752,47 @@ export default function App() {
   );
 
   useEffect(() => {
-    setResultProductViewKey(selectedProduct?.viewKey || productColumns[0]?.viewKey || "");
     setResultProductViewMode("target_total");
-  }, [lastRun?.run_id, productColumns, selectedProduct?.viewKey]);
+  }, [lastRun?.run_id, selectedProduct?.viewKey]);
   const openTargetProductDialog = useCallback(() => {
     setTargetProductDraftKey(configuredTargetProductKey);
     setTargetProductDraftQuantityMode(targetProductQuantityMode);
     setTargetProductDraftQuantity(targetProductQuantity);
-    setResultProductViewKey(selectedProduct?.viewKey || productColumns[0]?.viewKey || "");
+    setTargetProductDraftUnit(targetProductUnit);
     setResultProductViewMode("target_total");
     setShowTargetProductDialog(true);
-  }, [configuredTargetProductKey, productColumns, selectedProduct?.viewKey, targetProductQuantity, targetProductQuantityMode]);
+  }, [configuredTargetProductKey, targetProductQuantity, targetProductQuantityMode, targetProductUnit]);
   const focusTargetProductTotalView = useCallback(() => {
-    setResultProductViewKey(selectedProduct?.viewKey || productColumns[0]?.viewKey || "");
     setResultProductViewMode("target_total");
-  }, [productColumns, selectedProduct?.viewKey]);
+  }, []);
   const saveTargetProductConfig = useCallback(() => {
     setSelectedProductKey(targetProductDraftKey || targetProductCandidates[0]?.productKey || "");
     setTargetProductQuantityMode(targetProductDraftQuantityMode);
     setTargetProductQuantity(targetProductDraftQuantity || "1");
-    const nextSelectedMatchKey = targetProductDraftKey || targetProductCandidates[0]?.productKey || "";
-    const nextSelectedViewKey =
-      productColumns.find((row) => row.matchKey === nextSelectedMatchKey)?.viewKey || productColumns[0]?.viewKey || "";
-    setResultProductViewKey(nextSelectedViewKey);
+    setTargetProductUnit(targetProductDraftUnit);
     setResultProductViewMode("target_total");
     setShowTargetProductDialog(false);
-  }, [productColumns, targetProductCandidates, targetProductDraftKey, targetProductDraftQuantity, targetProductDraftQuantityMode]);
+  }, [targetProductCandidates, targetProductDraftKey, targetProductDraftQuantity, targetProductDraftQuantityMode, targetProductDraftUnit]);
   const hasProductResultView = productColumns.length > 0 && Array.isArray(lastRun?.lci_result?.product_values);
   const selectedProductClimateRow = useMemo(
-    () =>
-      productCfpRows.find((row) => selectedProduct?.viewKey && row.viewKey === selectedProduct.viewKey) ??
-      productCfpRows.find((row) => selectedProduct?.productKey && row.productKey === selectedProduct.productKey) ??
-      productCfpRows.find(
-        (row) => buildProjectTargetMatchKey(row.processUuid, row.productFlowUuid) === configuredTargetProductKey,
-      ) ?? productCfpRows[0] ?? null,
-    [configuredTargetProductKey, productCfpRows, selectedProduct?.productKey, selectedProduct?.viewKey],
+    () => productCfpRows.find((row) => row.viewKey === selectedProduct?.viewKey) ?? null,
+    [productCfpRows, selectedProduct?.viewKey],
   );
-  const selectedProductClimateTotal = useMemo(
-    () => (selectedProductClimateRow ? selectedProductClimateRow.value * targetProductQuantityValue : null),
-    [selectedProductClimateRow, targetProductQuantityValue],
-  );
-  const targetProductClimateUnitLabel = useMemo(() => {
-    if (!selectedProduct) {
-      return "";
+  const targetProductClimate = useMemo(() => {
+    const rawValue = selectedProductClimateRow?.rawValue;
+    if (rawValue == null || !selectedProduct || targetQuantityInProductUnit === null) {
+      return null;
     }
-    return `kg CO2-eq / ${targetProductQuantityValue} ${selectedProduct.unit || "unit"}`;
-  }, [selectedProduct, targetProductQuantityValue]);
+    const display = toDisplayResultValueByUnit(rawValue * targetQuantityInProductUnit, selectedProduct.unit, selectedProduct.unitGroup, {
+      unit: selectedProduct.flowDefaultUnit,
+      unitGroup: selectedProduct.flowDefaultUnitGroup,
+      factor: selectedProduct.resultFactorToFlowDefaultUnit,
+    }, "defined");
+    const denominatorUnit = targetDisplayUnit || display.unit;
+    const denominator = targetProductQuantityValue === 1 ? denominatorUnit : `${targetProductQuantityValue} ${denominatorUnit}`;
+    return { value: display.value, unitLabel: `kg CO2-eq / ${denominator}` };
+  }, [selectedProduct, selectedProductClimateRow, targetDisplayUnit, targetProductQuantityValue,
+    targetQuantityInProductUnit, toDisplayResultValueByUnit]);
   const targetProductSummaryLabel = useMemo(() => {
     if (!selectedProduct) {
       return uiLanguage === "zh" ? "未选择产品" : "No product selected";
@@ -5803,16 +5809,13 @@ export default function App() {
     }
     return parseTargetProductQuantity(targetProductDraftQuantity);
   }, [functionalUnit, targetProductDraftQuantity, targetProductDraftQuantityMode]);
-  const draftTargetProductDisplayUnit = useMemo(() => {
-    if (!draftTargetProduct) {
-      return "";
-    }
-    return toDisplayResultValueByUnit(0, draftTargetProduct.unit, draftTargetProduct.unitGroup).unitLabel.replace(
-      /^kg CO2-eq \/ /,
-      "",
-    );
-  }, [draftTargetProduct, toDisplayResultValueByUnit]);
-
+  const draftTargetEffectiveUnit = targetProductDraftQuantityMode === "functional_unit"
+    ? resolveFunctionalTargetUnit(functionalUnit, functionalUnitMetadata, unitDefinitions, draftTargetProduct?.unit) || targetProductDraftUnit
+    : targetProductDraftUnit;
+  const draftTargetUnits = [...new Set([
+    targetProductDraftUnit, draftTargetProduct?.unit,
+    ...unitDefinitions.filter((row) => row.unit_group === draftTargetProduct?.unitGroup).map((row) => row.unit_name),
+  ].filter((unit): unit is string => Boolean(unit)))];
   useEffect(() => {
     setExpandedResultProcesses((prev) => {
       const available = new Set(groupedProductCfpRows.map((group) => group.processUuid));
@@ -6082,8 +6085,8 @@ export default function App() {
                 <strong className="run-analysis-summary-value">
                   {runUsesEf31CfpView && characterizationIncomplete
                     ? "—"
-                    : runUsesEf31CfpView && selectedProductClimateTotal !== null
-                      ? `${selectedProductClimateTotal.toExponential(3)} ${targetProductClimateUnitLabel || ""}`.trim()
+                    : runUsesEf31CfpView && targetProductClimate !== null
+                      ? `${targetProductClimate.value.toExponential(3)} ${targetProductClimate.unitLabel}`
                       : runUsesEf31CfpView
                         ? "-"
                         : indicatorRows.length}
@@ -6096,7 +6099,9 @@ export default function App() {
                     ? uiLanguage === "zh"
                       ? "缺少表征因子，结果不完整"
                       : "Missing characterization factors; results incomplete"
-                    : targetProductSummaryLabel}
+                    : targetUnitUnavailable
+                      ? uiLanguage === "zh" ? `无法换算目标单位 ${targetDisplayUnit}` : `Cannot convert target unit ${targetDisplayUnit}`
+                      : targetProductSummaryLabel}
                 </span>
               </button>
             </div>
@@ -6153,6 +6158,7 @@ export default function App() {
                               <button
                                 type="button"
                                 className="run-analysis-process-toggle"
+                                aria-expanded={expanded}
                                 onClick={() =>
                                   setExpandedResultProcesses((prev) =>
                                     prev.includes(group.processUuid)
@@ -6188,7 +6194,7 @@ export default function App() {
                                   </div>
                                 </td>
                                 <td className={`numeric ${!characterizationIncomplete && row.value === 0 ? "run-analysis-value--zero" : ""}`}>
-                                  {characterizationIncomplete ? "—" : row.value.toExponential(3)}
+                                  {characterizationIncomplete || row.value === null ? "—" : row.value.toExponential(3)}
                                 </td>
                                 <td className="run-analysis-unit-cell">{row.unitLabel}</td>
                                 <td>
@@ -6297,7 +6303,7 @@ export default function App() {
                             </td>
                             <td className="run-analysis-unit-cell">{row.unit || "-"}</td>
                             <td className={`numeric ${!characterizationIncomplete && row.selectedValue === 0 ? "run-analysis-value--zero" : ""}`}>
-                              {characterizationIncomplete ? "—" : row.selectedValue.toExponential(3)}
+                              {characterizationIncomplete || row.selectedValue === null ? "—" : row.selectedValue.toExponential(3)}
                             </td>
                           </tr>
                         ),
@@ -6556,7 +6562,10 @@ export default function App() {
                 {uiLanguage === "zh" ? "目标产品" : "Target product"}
                 <select
                   value={targetProductDraftKey}
-                  onChange={(event) => setTargetProductDraftKey(event.target.value)}
+                  onChange={(event) => {
+                    setTargetProductDraftKey(event.target.value);
+                    setTargetProductDraftUnit("");
+                  }}
                   disabled={targetProductCandidates.length === 0}
                 >
                   {targetProductCandidates.map((candidate) => (
@@ -6591,6 +6600,14 @@ export default function App() {
                   disabled={targetProductDraftQuantityMode === "functional_unit"}
                 />
               </label>
+              <label>
+                {uiLanguage === "zh" ? "目标单位" : "Target unit"}
+                <select value={targetProductDraftUnit} onChange={(event) => setTargetProductDraftUnit(event.target.value)}
+                  disabled={targetProductDraftQuantityMode === "functional_unit"}>
+                  <option value="">{uiLanguage === "zh" ? "跟随产品单位" : "Use product unit"}</option>
+                  {draftTargetUnits.map((unit) => <option key={unit} value={unit}>{unit}</option>)}
+                </select>
+              </label>
               <div className="target-product-preview">
                 <span className="target-product-preview-label">{uiLanguage === "zh" ? "当前说明" : "Preview"}</span>
                 <strong>
@@ -6607,8 +6624,8 @@ export default function App() {
                 <span>
                   {draftTargetProduct
                     ? uiLanguage === "zh"
-                      ? `结果展示将按 ${draftTargetProductQuantityValue} ${draftTargetProductDisplayUnit || draftTargetProduct.unit || "单位"} 计算。`
-                      : `Results will be displayed for ${draftTargetProductQuantityValue} ${draftTargetProductDisplayUnit || draftTargetProduct.unit || "unit"}.`
+                      ? `结果展示将按 ${draftTargetProductQuantityValue} ${draftTargetEffectiveUnit || draftTargetProduct.unit || "单位"} 计算。`
+                      : `Results will be displayed for ${draftTargetProductQuantityValue} ${draftTargetEffectiveUnit || draftTargetProduct.unit || "unit"}.`
                     : uiLanguage === "zh"
                       ? "请选择目标产品。"
                       : "Please choose a target product."}
@@ -6635,145 +6652,125 @@ export default function App() {
           </section>
         </div>
       )}
-      <main className="main">
-        <NodePalette />
-        <section className="workspace">
-          {connectionHint && connectionFix && (
-            <div
-              className={`inline-banner inline-banner--${connectionHintLevel === "error" ? "warning" : connectionHintLevel} inline-banner--action`}
-            >
-              <span onClick={clearConnectionHint}>{connectionHint}</span>
-              {connectionFix?.type === "insert_market" && (
-                <div className="inline-banner-actions">
-                  <button
-                    type="button"
-                    className="link-btn"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      applyConnectionFix();
-                    }}
-                  >
-                    自动插入 Market 并重连
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-          {hydrated ? (
-            <>
-              {showPtsCanvasLoading ? (
-                <div className="workspace-loading">{uiLanguage === "zh" ? "正在加载 PTS..." : "Loading PTS..."}</div>
-              ) : (
-                <GraphCanvas
-                  canvasLoadKey={canvasLoadKey}
-                  onOpenProjectTarget={openTargetProductDialog}
-                  onRequestUnpackPts={handleUnpackPts}
-                />
-              )}
-              <NodeCreatorDrawer />
-              <UnitProcessImportDialog />
-              {showPtsPublishWarnings && (
-                <div className="run-analysis-subdialog-mask" onClick={() => setShowPtsPublishWarnings(false)}>
-                  <section className="run-analysis-subdialog pts-warning-subdialog" onClick={(event) => event.stopPropagation()}>
-                    <div className="run-analysis-subdialog-head">
-                      <strong>
-                        {uiLanguage === "zh"
-                          ? `PTS 建模提醒 (${ptsPublishWarnings.length})`
-                          : `PTS Modeling Warnings (${ptsPublishWarnings.length})`}
-                      </strong>
-                      <button type="button" className="drawer-close-btn" onClick={() => setShowPtsPublishWarnings(false)}>
-                        {i18n.close}
-                      </button>
-                    </div>
-                    <div className="run-analysis-table-wrap run-analysis-table-wrap-warning-dialog">
-                      <table className="run-analysis-table">
-                        <thead>
-                          <tr>
-                            <th style={{ width: 64 }}>#</th>
-                            <th>{uiLanguage === "zh" ? "节点" : "Node"}</th>
-                            <th>{uiLanguage === "zh" ? "提醒" : "Warning"}</th>
-                            <th>{uiLanguage === "zh" ? "定位" : "Locate"}</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {ptsPublishWarnings.map((warning, idx) => {
-                            const warningText = formatPtsModelingWarningMessage(warning, uiLanguage);
-                            const metrics =
-                              warning.actualTotal != null || warning.expectedTotal != null
-                                ? `actual=${warning.actualTotal ?? "-"}, expected=${warning.expectedTotal ?? "-"}`
-                                : "";
-                            const ptsNodeId = warning.ptsNodeId;
-                            return (
-                              <tr key={`pts_publish_warning_${warning.code}_${idx}`}>
-                                <td className="run-analysis-warning-index">{idx + 1}</td>
-                                <td title={warning.nodeName || warning.ptsUuid || warning.ptsNodeId || warning.code}>
-                                  {warning.nodeName || warning.ptsUuid || warning.ptsNodeId || warning.code}
-                                </td>
-                                <td title={warningText}>
-                                  <div>{warningText}</div>
-                                  <div className="pts-warning-meta">
-                                    {[warning.code, metrics].filter(Boolean).join(" | ")}
-                                  </div>
-                                </td>
-                                <td>
-                                  {ptsNodeId ? (
-                                    <button
-                                      type="button"
-                                      className="link-btn"
-                                      onClick={() => {
-                                        openNodeInspector(ptsNodeId);
-                                        setShowPtsPublishWarnings(false);
-                                      }}
-                                    >
-                                      {uiLanguage === "zh" ? "定位 PTS" : "Locate PTS"}
-                                    </button>
-                                  ) : (
-                                    "-"
-                                  )}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                          {ptsPublishWarnings.length === 0 && (
+      <ReactFlowProvider>
+        <main className="main">
+          <NodePalette key={activeCanvasId} />
+          <section className="workspace">
+            {hydrated ? (
+              <>
+                {showPtsCanvasLoading ? (
+                  <div className="workspace-loading">{uiLanguage === "zh" ? "正在加载 PTS..." : "Loading PTS..."}</div>
+                ) : (
+                  <GraphCanvas
+                    canvasLoadKey={canvasLoadKey}
+                    onOpenProjectTarget={openTargetProductDialog}
+                    onRequestUnpackPts={handleUnpackPts}
+                  />
+                )}
+                <UnitProcessImportDialog />
+                {showPtsPublishWarnings && (
+                  <div className="run-analysis-subdialog-mask" onClick={() => setShowPtsPublishWarnings(false)}>
+                    <section className="run-analysis-subdialog pts-warning-subdialog" onClick={(event) => event.stopPropagation()}>
+                      <div className="run-analysis-subdialog-head">
+                        <strong>
+                          {uiLanguage === "zh"
+                            ? `PTS 建模提醒 (${ptsPublishWarnings.length})`
+                            : `PTS Modeling Warnings (${ptsPublishWarnings.length})`}
+                        </strong>
+                        <button type="button" className="drawer-close-btn" onClick={() => setShowPtsPublishWarnings(false)}>
+                          {i18n.close}
+                        </button>
+                      </div>
+                      <div className="run-analysis-table-wrap run-analysis-table-wrap-warning-dialog">
+                        <table className="run-analysis-table">
+                          <thead>
                             <tr>
-                              <td colSpan={4}>{uiLanguage === "zh" ? "无提醒" : "No warnings"}</td>
+                              <th style={{ width: 64 }}>#</th>
+                              <th>{uiLanguage === "zh" ? "节点" : "Node"}</th>
+                              <th>{uiLanguage === "zh" ? "提醒" : "Warning"}</th>
+                              <th>{uiLanguage === "zh" ? "定位" : "Locate"}</th>
                             </tr>
-                          )}
-                        </tbody>
-                      </table>
-                    </div>
-                  </section>
-                </div>
-              )}
-              <InspectorPanel
-                onStatus={setStatusText}
-                sourcePolicy={currentSourcePolicy}
-                initialNodeTab={repairInspectorTab}
-                initialProcessInfoNodeId={repairProcessInfoNodeId}
-                initialAssociationNodeId={runIssueAssociationTarget?.nodeId}
-                initialAssociationPortId={runIssueAssociationTarget?.portId}
-                initialAssociationRequestKey={runIssueAssociationTarget?.requestKey}
-              />
-              <FlowBalanceDialog />
-              <PtsPortEditorDialog />
-              <PtsVersionHistoryDialog
-                open={ptsHistoryOpen}
-                loading={ptsHistoryLoading}
-                projectId={projectId}
-                ptsName={activePtsNode?.data.name ?? ""}
-                ptsUuid={activePtsUuid ?? ""}
-                compileItems={ptsCompileHistory}
-                publishedItems={ptsPublishedHistory}
-                activePublishedVersion={ptsHistoryActivePublishedVersion}
-                uiLanguage={uiLanguage}
-                onClose={() => setPtsHistoryOpen(false)}
-              />
-            </>
-          ) : (
-            <div className="workspace-loading">正在恢复项目视图...</div>
-          )}
-        </section>
-      </main>
+                          </thead>
+                          <tbody>
+                            {ptsPublishWarnings.map((warning, idx) => {
+                              const warningText = formatPtsModelingWarningMessage(warning, uiLanguage);
+                              const metrics =
+                                warning.actualTotal != null || warning.expectedTotal != null
+                                  ? `actual=${warning.actualTotal ?? "-"}, expected=${warning.expectedTotal ?? "-"}`
+                                  : "";
+                              const ptsNodeId = warning.ptsNodeId;
+                              return (
+                                <tr key={`pts_publish_warning_${warning.code}_${idx}`}>
+                                  <td className="run-analysis-warning-index">{idx + 1}</td>
+                                  <td title={warning.nodeName || warning.ptsUuid || warning.ptsNodeId || warning.code}>
+                                    {warning.nodeName || warning.ptsUuid || warning.ptsNodeId || warning.code}
+                                  </td>
+                                  <td title={warningText}>
+                                    <div>{warningText}</div>
+                                    <div className="pts-warning-meta">
+                                      {[warning.code, metrics].filter(Boolean).join(" | ")}
+                                    </div>
+                                  </td>
+                                  <td>
+                                    {ptsNodeId ? (
+                                      <button
+                                        type="button"
+                                        className="link-btn"
+                                        onClick={() => {
+                                          openNodeInspector(ptsNodeId);
+                                          setShowPtsPublishWarnings(false);
+                                        }}
+                                      >
+                                        {uiLanguage === "zh" ? "定位 PTS" : "Locate PTS"}
+                                      </button>
+                                    ) : (
+                                      "-"
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                            {ptsPublishWarnings.length === 0 && (
+                              <tr>
+                                <td colSpan={4}>{uiLanguage === "zh" ? "无提醒" : "No warnings"}</td>
+                              </tr>
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </section>
+                  </div>
+                )}
+                <InspectorPanel
+                  onStatus={setStatusText}
+                  sourcePolicy={currentSourcePolicy}
+                  initialNodeTab={repairInspectorTab}
+                  initialProcessInfoNodeId={repairProcessInfoNodeId}
+                  initialAssociationNodeId={runIssueAssociationTarget?.nodeId}
+                  initialAssociationPortId={runIssueAssociationTarget?.portId}
+                  initialAssociationRequestKey={runIssueAssociationTarget?.requestKey}
+                />
+                <FlowBalanceDialog />
+                <PtsPortEditorDialog />
+                <PtsVersionHistoryDialog
+                  open={ptsHistoryOpen}
+                  loading={ptsHistoryLoading}
+                  projectId={projectId}
+                  ptsName={activePtsNode?.data.name ?? ""}
+                  ptsUuid={activePtsUuid ?? ""}
+                  compileItems={ptsCompileHistory}
+                  publishedItems={ptsPublishedHistory}
+                  activePublishedVersion={ptsHistoryActivePublishedVersion}
+                  uiLanguage={uiLanguage}
+                  onClose={() => setPtsHistoryOpen(false)}
+                />
+              </>
+            ) : (
+              <div className="workspace-loading">正在恢复项目视图...</div>
+            )}
+          </section>
+        </main>
+      </ReactFlowProvider>
     </div>
   );
 }

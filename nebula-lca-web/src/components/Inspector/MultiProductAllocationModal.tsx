@@ -1,4 +1,4 @@
-import type { AllocationBasisMethod, FlowPort } from "../../model/node";
+import { usesManualAllocation, type AllocationBasisMethod, type FlowPort } from "../../model/node";
 
 type AllocationPreview = {
   factors: Record<string, number> | null;
@@ -47,10 +47,7 @@ export function MultiProductAllocationModal({
     return null;
   }
 
-  const manualMode = products.some((port) =>
-    port.allocationBasis?.method === "manual_factor"
-    || port.allocationFactor !== null && port.allocationFactor !== undefined
-  );
+  const manualMode = products.some(usesManualAllocation);
   const baseProduct = products[0];
   const baseUnitGroup = baseProduct ? getUnitGroupLabel(baseProduct) : "";
   const mismatchedProducts = products.filter((port, index) => index > 0 && getUnitGroupLabel(port) !== baseUnitGroup);

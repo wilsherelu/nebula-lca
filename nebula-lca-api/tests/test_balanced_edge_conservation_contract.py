@@ -190,3 +190,20 @@ def test_balanced_single_edge_accepts_unit_switch_when_flow_basis_conserves():
     )
 
     validate_graph_contract(graph, require_balanced_conservation=True)
+
+
+def test_balanced_single_edge_compares_mj_and_kwh_in_the_same_basis():
+    payload = _balanced_graph(provider_amount=3.6, consumer_amount=1)
+    payload["nodes"][0]["outputs"][0].update(unit="MJ", unitGroup="Units of energy")
+    payload["nodes"][1]["inputs"][0].update(unit="kWh", unitGroup="Units of energy")
+    payload["exchanges"][0].update(unit="MJ")
+    graph = HybridGraph.model_validate(payload)
+    factors = {("Units of energy", "MJ"): 1.0, ("Units of energy", "kWh"): 3.6}
+
+    validate_graph_contract(graph, require_balanced_conservation=True, unit_factors=factors)
+
+    graph.nodes[1].inputs[0].amount = 0.5
+    with pytest.raises(HTTPException) as exc:
+        validate_graph_contract(graph, require_balanced_conservation=True, unit_factors=factors)
+    evidence = exc.value.detail["evidence"][0]
+    assert evidence["difference_in_flow_basis"] == pytest.approx(1.8)

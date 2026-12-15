@@ -99,8 +99,15 @@ class IntermediateFlowLink(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
+def is_generated_carbon_release(port: dict) -> bool:
+    metadata = port.get("metadata")
+    return (port.get("type") == "biosphere" and isinstance(metadata, dict)
+            and metadata.get("generated_by") == "carbon_accounting_core")
+
+
 class FlowPort(BaseModel):
     id: str
+    metadata: dict | None = None
     legacy_port_id: str | None = Field(default=None, alias="legacyPortId")
     flowUuid: str
     flow_source_namespace: str | None = Field(default=None, alias="flowSourceNamespace")
@@ -140,6 +147,27 @@ class FlowPort(BaseModel):
     intermediate_flow_link: IntermediateFlowLink | None = Field(default=None, alias="intermediateFlowLink")
     model_config = ConfigDict(populate_by_name=True)
 
+    @model_validator(mode="before")
+    @classmethod
+    def preserve_missing_amount(cls, value: object) -> object:
+        if not isinstance(value, dict):
+            return value
+        metadata = value.get("metadata")
+        flagged = value.get("amount_missing") is True or (
+            isinstance(metadata, dict) and metadata.get("amount_missing") is True
+        )
+        if not flagged or "amount" not in value:
+            return value
+        if metadata is not None and not isinstance(metadata, dict):
+            return value
+        if value["amount"] is not None and value["amount"] != 0:
+            raise ValueError("A missing exchange amount must be null or zero.")
+        return {**value, "amount": 0, "metadata": {**(metadata or {}), "amount_missing": True}}
+
+    @property
+    def amount_missing(self) -> bool:
+        return (self.metadata or {}).get("amount_missing") is True
+
     @field_validator("isProduct", mode="before")
     @classmethod
     def normalize_is_product(cls, value: object) -> bool:
@@ -170,6 +198,8 @@ class HybridNode(BaseModel):
     pts_published_version: int | None = Field(default=None, alias="pts_published_version")
     pts_published_artifact_id: str | None = Field(default=None, alias="pts_published_artifact_id")
     process_uuid: str = Field(alias="process_uuid")
+    source_process_uuid: str | None = None
+    import_mode: ProcessImportMode | None = None
     name: str
     location: str
     source_system: str | None = Field(default=None, alias="source_system")
@@ -745,6 +775,8 @@ class FilteredExchangeEvidence(BaseModel):
 
 
 class ImportedProcessPortItem(BaseModel):
+    source_exchange_id: str | None = None
+    data_set_internal_id: str | None = None
     flow_uuid: str | None = None
     flow_name: str | None = None
     flow_name_en: str | None = None

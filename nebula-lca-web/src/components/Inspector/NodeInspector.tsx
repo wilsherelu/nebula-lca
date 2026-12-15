@@ -2,7 +2,7 @@ import { getApiBase } from "../../apiBase";
 import type { Node } from "@xyflow/react";
 import { useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
-import type { AllocationBasisMethod, FlowPort, LcaNodeData, ProcessMode, UnitGroupSwitchSnapshot } from "../../model/node";
+import { usesManualAllocation, type AllocationBasisMethod, type FlowPort, type LcaNodeData, type ProcessMode, type UnitGroupSwitchSnapshot } from "../../model/node";
 import { uniquePinnedFlowIdentity } from "../../model/pinnedFlowIdentity";
 import { useLcaGraphStore } from "../../store/lcaGraphStore";
 import { CreateFlowDialog } from "../CreateFlowDialog";
@@ -66,7 +66,7 @@ type ProcessInfoDraft = {
   referenceYear: string;
   timeRepresentativeness: string;
   technologyDescription: string;
-  referenceProductFlowUuid: string;
+  referenceProductPortKey: string;
   referenceProductText: string;
 };
 
@@ -88,7 +88,15 @@ function updatePortValue(ports: FlowPort[], portId: string, key: keyof FlowPort,
       return port;
     }
     if (key === "amount") {
-      return { ...port, amount: Number(value) || 0 };
+      if (value === "") {
+        return { ...port, amount: 0, metadata: { ...port.metadata, amount_missing: true } };
+      }
+      const amount = Number(value);
+      if (!Number.isFinite(amount)) return port;
+      if (!port.metadata?.amount_missing) return { ...port, amount };
+      const metadata = { ...port.metadata };
+      delete metadata.amount_missing;
+      return { ...port, amount, metadata };
     }
     if (key === "unit") {
       return { ...port, unit: String(value) };
@@ -142,6 +150,20 @@ function isElementaryFlow(flow: CatalogFlow): boolean {
   const t = (flow.flow_type || "").toLowerCase();
   return t.includes("elementary") || t.includes("basic") || t.includes("biosphere");
 }
+
+function isWasteFlowType(value: unknown): boolean {
+  const type = String(value ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  return type === "waste" || type === "waste_flow";
+}
+
+const referencePortKey = (port: FlowPort): string => `${port.direction}:${port.id}`;
+
+const matchesProductReference = (node: LcaNodeData, port: FlowPort): boolean => (
+  (!node.referenceProductDirection || node.referenceProductDirection === port.direction) &&
+  (node.referenceProductFlowUuid
+    ? port.flowUuid === node.referenceProductFlowUuid
+    : Boolean(node.referenceProduct && port.name === node.referenceProduct))
+);
 
 function flowSourceGroup(flow: CatalogFlow): "ecoinvent" | "custom" | "tiangong" | "unknown" {
   const source = String(flow.source ?? "").trim().toLowerCase();
@@ -233,6 +255,7 @@ function toPortFromReference(flow: CatalogFlow, direction: "input" | "output", t
   return {
     id: `${direction}_${suffix}`,
     flowUuid: flow.flow_uuid,
+    ...(isWasteFlowType(flow.flow_type) ? { metadata: { flow_subtype: "waste" } } : {}),
     flowSourceNamespace: String(flow.source_namespace ?? "").trim() || undefined,
     flowVersion: String(flow.source_version ?? "").trim() || undefined,
     flowPropertyUuid: String(flow.tidas_flow_property_uuid ?? "").trim() || undefined,
@@ -358,18 +381,17 @@ function FlowSection({
             {getDisplayName ? getDisplayName(port) : port.name}
           </div>
           {plainReadOnly ? (
-            <div className="flow-value-readonly" title={String(Number.isFinite(port.amount) ? port.amount : 0)}>
-              {Number.isFinite(port.amount) ? port.amount : 0}
+            <div className="flow-value-readonly" title={port.metadata?.amount_missing ? "" : String(port.amount)}>
+              {port.metadata?.amount_missing ? "" : Number.isFinite(port.amount) ? port.amount : 0}
             </div>
           ) : (
             <input
               type="number"
               disabled={locked}
-              value={Number.isFinite(port.amount) ? port.amount : 0}
-              onChange={(event) => {
-                const next = Number(event.target.value);
-                onChange(updatePortValue(ports, port.id, "amount", Number.isFinite(next) ? next : 0));
-              }}
+              aria-label={`${getDisplayName ? getDisplayName(port) : port.name} ${t("数量", "amount")}`}
+              placeholder={port.metadata?.amount_missing ? t("待填写", "Required") : undefined}
+              value={port.metadata?.amount_missing ? "" : Number.isFinite(port.amount) ? port.amount : 0}
+              onChange={(event) => onChange(updatePortValue(ports, port.id, "amount", event.target.value))}
             />
           )}
           {plainReadOnly ? (
@@ -509,7 +531,7 @@ export function NodeInspector({
     referenceYear: "2026",
     timeRepresentativeness: "",
     technologyDescription: "",
-    referenceProductFlowUuid: "",
+    referenceProductPortKey: "",
     referenceProductText: "",
   });
   const [processLocationLoadError, setProcessLocationLoadError] = useState("");
@@ -784,10 +806,7 @@ export function NodeInspector({
       };
     }
 
-    const manualPorts = ports.filter((port) =>
-      port.allocationBasis?.method === "manual_factor"
-      || port.allocationFactor !== null && port.allocationFactor !== undefined
-    );
+    const manualPorts = ports.filter(usesManualAllocation);
     if (manualPorts.length > 0) {
       const factors: Record<string, number> = {};
       for (const port of ports) {
@@ -1199,6 +1218,15 @@ export function NodeInspector({
   const externalOutIntermediate = node.data.outputs.filter((p) => p.type !== "biosphere");
   const externalOutElementary = node.data.outputs.filter((p) => p.type === "biosphere");
   const productOutputs = externalOutIntermediate.filter((port) => Boolean(port.isProduct));
+  const wasteProductInputs = externalInIntermediate.filter((port) => port.isProduct && (
+    node.data.lciRole === "waste_sink" ||
+    (node.data.referenceProductDirection === "input" && matchesProductReference(node.data, port)) ||
+    isWasteFlowType([
+      port.metadata?.flow_subtype, port.metadata?.flowSubtype,
+      port.metadata?.flow_type, port.metadata?.flowType, flowTypeByUuid[port.flowUuid],
+    ].find((value) => typeof value === "string" && Boolean(value.trim())))
+  ));
+  const referenceProducts = [...productOutputs, ...wasteProductInputs];
   const updateLciInventoryGroup = (groupKey: RemoteInventoryGroupKey, patch: Partial<RemoteInventoryGroupState>) => {
     setLciInventoryGroups((prev) => ({
       ...prev,
@@ -1207,15 +1235,14 @@ export function NodeInspector({
   };
   const openProcessInfoModal = () => {
     const selectedProduct =
-      productOutputs.find((port) => port.flowUuid === node.data.referenceProductFlowUuid) ??
-      productOutputs.find((port) => port.name === node.data.referenceProduct) ??
-      productOutputs[0];
+      referenceProducts.find((port) => matchesProductReference(node.data, port)) ??
+      (!node.data.referenceProductDirection && !node.data.referenceProductFlowUuid ? productOutputs[0] : undefined);
     setProcessInfoDraft({
       location: node.data.location ?? "",
       referenceYear: String(node.data.referenceYear ?? 2026),
       timeRepresentativeness: node.data.timeRepresentativeness ?? "",
       technologyDescription: node.data.technologyDescription ?? "Nebula generated",
-      referenceProductFlowUuid: selectedProduct?.flowUuid ?? "",
+      referenceProductPortKey: selectedProduct ? referencePortKey(selectedProduct) : "",
       referenceProductText: node.data.referenceProduct || selectedProduct?.name || "",
     });
     setProcessLocationLoadError("");
@@ -1226,7 +1253,7 @@ export function NodeInspector({
       onStatus?.(processLocationLoadError);
       return;
     }
-    const selectedProduct = productOutputs.find((port) => port.flowUuid === processInfoDraft.referenceProductFlowUuid);
+    const selectedProduct = referenceProducts.find((port) => referencePortKey(port) === processInfoDraft.referenceProductPortKey);
     const rawYear = Number(processInfoDraft.referenceYear);
     const referenceYear = Number.isInteger(rawYear) && rawYear >= 1000 && rawYear <= 9999 ? rawYear : 2026;
     updateNode(node.id, (current) => ({
@@ -1239,7 +1266,7 @@ export function NodeInspector({
         technologyDescription: processInfoDraft.technologyDescription.trim() || "Nebula generated",
         referenceProduct: selectedProduct?.name ?? processInfoDraft.referenceProductText.trim(),
         referenceProductFlowUuid: selectedProduct?.flowUuid ?? current.data.referenceProductFlowUuid,
-        referenceProductDirection: selectedProduct ? "output" : current.data.referenceProductDirection,
+        referenceProductDirection: selectedProduct?.direction ?? current.data.referenceProductDirection,
       },
     }));
     setProcessInfoOpen(false);
@@ -1451,9 +1478,11 @@ export function NodeInspector({
       fetch(`${API_BASE}/reference/processes/${encodeURIComponent(lciVectorProcessUuid)}/exchange-summary?${params.toString()}`, {
         signal: controller.signal,
       })
-        .then((resp) => {
+        .then(async (resp) => {
           if (!resp.ok) {
-            throw new Error(`HTTP ${resp.status}`);
+            const body = await resp.json().catch(() => null);
+            const message = body?.detail?.message;
+            throw new Error(typeof message === "string" && message.trim() ? message : `HTTP ${resp.status}`);
           }
           return resp.json();
         })
@@ -2143,7 +2172,11 @@ export function NodeInspector({
           : t("警告：输入端被定义为产品流，请检查产品定义是否符合预期。", "Warning: the input was marked as a product flow. Please check whether the product definition is intended.");
       }
 
+      const existingInputReference = current.data.referenceProductDirection === "input"
+        ? nextInputs.find((port) => port.isProduct && matchesProductReference(current.data, port))
+        : undefined;
       const primaryProduct =
+        existingInputReference ??
         nextOutputs.find((port) => port.isProduct) ??
         nextInputs.find((port) => port.isProduct) ??
         nextOutputs.find((port) => (current.data.referenceProductFlowUuid ?? "") === port.flowUuid) ??
@@ -2901,19 +2934,28 @@ export function NodeInspector({
                   onChange={(event) => setProcessInfoDraft((prev) => ({ ...prev, technologyDescription: event.target.value }))}
                 />
               </label>
-              {productOutputs.length > 0 ? (
+              {referenceProducts.length > 0 ? (
                 <label className="process-info-field span-2">
                   {t("参考产品", "Reference Product")}
                   <select
-                    value={processInfoDraft.referenceProductFlowUuid}
-                    disabled={productOutputs.length <= 1}
-                    onChange={(event) => setProcessInfoDraft((prev) => ({ ...prev, referenceProductFlowUuid: event.target.value }))}
+                    value={processInfoDraft.referenceProductPortKey}
+                    onChange={(event) => setProcessInfoDraft((prev) => ({ ...prev, referenceProductPortKey: event.target.value }))}
                   >
-                    {productOutputs.map((port) => (
-                      <option key={port.id} value={port.flowUuid}>
-                        {getPortDisplayName(port)}
-                      </option>
-                    ))}
+                    <option value="" disabled>{t("请选择参考产品", "Choose a reference product")}</option>
+                    {productOutputs.length > 0 && (
+                      <optgroup label={t("产品输出", "Product outputs")}>
+                        {productOutputs.map((port) => (
+                          <option key={referencePortKey(port)} value={referencePortKey(port)}>{getPortDisplayName(port)}</option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {wasteProductInputs.length > 0 && (
+                      <optgroup label={t("废物处理输入", "Waste treatment inputs")}>
+                        {wasteProductInputs.map((port) => (
+                          <option key={referencePortKey(port)} value={referencePortKey(port)}>{getPortDisplayName(port)}</option>
+                        ))}
+                      </optgroup>
+                    )}
                   </select>
                 </label>
               ) : (

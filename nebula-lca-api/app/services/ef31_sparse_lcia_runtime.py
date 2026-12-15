@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import sys
 from dataclasses import dataclass
 from functools import lru_cache
@@ -13,9 +14,13 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from ..config import PROJECT_ROOT, WORKSPACE_ROOT, settings
+from ..flow_unit_semantics import _unit_factor, build_unit_reference_maps
 from .ef31_runtime_csv import ACTIVE_MANIFEST_NAME, DEFAULT_EF31_RUNTIME_ROOT
-from .lci_runtime import expand_graph_lci_inventory, load_process_vectors
-from ..models import FlowRecord, LciBiosphereFlowKey
+from .lci_runtime import (
+    expand_graph_lci_inventory, has_embedded_lci_vector, lci_reference_scale,
+    load_inventory_flow_keys, load_process_vectors,
+)
+from ..models import FlowRecord, ReferenceProcess
 from ..schemas import HybridGraph
 from .public_flow_mapping_service import apply_elementary_mappings_to_snapshot
 
@@ -63,14 +68,13 @@ def try_run_hybrid_sparse_lcia(
         return None
 
     from ..solver import to_tiangong_like
-    from ..solver_adapter import _ensure_embedded_solver_core, _resolve_embedded_ef31_dirs
+    from ..solver_adapter import _ensure_embedded_solver_core, _resolve_embedded_ef31_dirs, _runtime_covered_elementary_uuids
 
     snapshot = to_tiangong_like(
         graph,
         flow_type_by_uuid=flow_type_by_uuid,
         flow_source_by_uuid=flow_source_by_uuid,
     )
-    elementary_mapping_trace = apply_elementary_mappings_to_snapshot(snapshot)
     lci_process_set = set(process_uuids)
     if any(str(link.get("consumer_process_uuid") or "") in lci_process_set for link in snapshot.get("links", [])):
         return None
@@ -80,6 +84,10 @@ def try_run_hybrid_sparse_lcia(
     if missing_vectors:
         return None
 
+    runtime_dirs = [runtime_root] if runtime_root is not None else _resolve_embedded_ef31_dirs()
+    elementary_mapping_trace = apply_elementary_mappings_to_snapshot(
+        snapshot, preserve_native_uuids=_runtime_covered_elementary_uuids(snapshot, runtime_dirs),
+    )
     _ensure_embedded_solver_core()
     import importlib
     import numpy as np
@@ -92,13 +100,12 @@ def try_run_hybrid_sparse_lcia(
     process_count = len(process_index)
 
     needed_flow_key_ids = sorted({flow_key_id for vector in vectors.values() for flow_key_id in vector})
-    flow_key_rows = _load_flow_keys(db, needed_flow_key_ids)
+    flow_key_rows = load_inventory_flow_keys(db, needed_flow_key_ids)
     b_matrix = base["B"]
     observed_flow_uuids = {
         *[str(flow_uuid) for flow_uuid in b_matrix.get("rows", [])],
         *[str(row.flow_uuid) for row in flow_key_rows.values()],
     }
-    runtime_dirs = [runtime_root] if runtime_root is not None else _resolve_embedded_ef31_dirs()
     issues = base.setdefault("issues", [])
     c_pack = runtime_cache.GLOBAL_EF31_RUNTIME_CACHE.build_c_matrix_from_sources(
         [str(path) for path in runtime_dirs],
@@ -135,6 +142,7 @@ def try_run_hybrid_sparse_lcia(
         row.flow_uuid: row
         for row in db.query(FlowRecord).filter(FlowRecord.flow_uuid.in_(sorted(observed_flow_uuids))).all()
     } if observed_flow_uuids else {}
+    conversions = _inventory_unit_factors(db, flow_key_rows, flow_rows)
     for flow_uuid, row in flow_rows.items():
         flow_name_map.setdefault(flow_uuid, str(row.flow_name or ""))
     for entry in b_matrix.get("data", []):
@@ -148,6 +156,13 @@ def try_run_hybrid_sparse_lcia(
     expanded_port_count = 0
     provenance: list[dict[str, Any]] = []
     allocation_total = base.get("allocation_total", {})
+    nodes_by_process = {node.process_uuid: node for node in lci_nodes}
+    if len(nodes_by_process) != len(lci_nodes):
+        return None
+    processes = {
+        row.process_uuid: row for row in db.query(ReferenceProcess)
+        .filter(ReferenceProcess.process_uuid.in_(process_uuids)).all()
+    }
     for process_uuid, vector in vectors.items():
         column = process_pos.get(process_uuid)
         if column is None:
@@ -155,6 +170,7 @@ def try_run_hybrid_sparse_lcia(
         denominator = float(allocation_total.get(process_uuid) or 1.0)
         if denominator <= 0:
             return None
+        basis = lci_reference_scale(db, nodes_by_process[process_uuid], processes.get(process_uuid))
         expanded_port_count += len(vector)
         for flow_key_id, amount in vector.items():
             flow_key = flow_key_rows.get(int(flow_key_id))
@@ -162,10 +178,10 @@ def try_run_hybrid_sparse_lcia(
                 continue
             flow_uuid = str(flow_key.flow_uuid)
             factors = factor_by_flow_uuid.get(flow_uuid, [])
-            normalized_amount = float(amount) / denominator
+            normalized_amount = float(amount) * conversions.get(int(flow_key_id), 1.0) * basis["scale"] / denominator
             for indicator_pos, coefficient in factors:
                 characterized[indicator_pos, column] += normalized_amount * float(coefficient)
-        provenance.append({"process_uuid": process_uuid, "nnz": len(vector), "denominator": denominator})
+        provenance.append({"process_uuid": process_uuid, "nnz": len(vector), "denominator": denominator, **basis})
 
     values = characterized @ np.linalg.inv(a_matrix)
     runtime_flow_uuids = set(c_pack.get("runtime_flow_uuids", set()))
@@ -282,13 +298,41 @@ def try_run_direct_sparse_lcia(
     )
 
 
+class InventoryUnitError(ValueError):
+    """A stored inventory exchange cannot be expressed in its flow's default unit."""
+
+
+def _inventory_unit_factors(db, keys, flows):
+    # Synced vectors retain the provider's unit. EF factors apply to the
+    # flow default unit, just as for an expanded biosphere port.
+    conversions = {}
+    maps = None
+    for key_id, key in keys.items():
+        flow = flows.get(key.flow_uuid)
+        if flow is None or not flow.default_unit or key.canonical_unit == flow.default_unit:
+            continue
+        if maps is None:
+            maps = build_unit_reference_maps(db)
+        source = _unit_factor(*maps, flow.unit_group, key.canonical_unit)
+        target = _unit_factor(*maps, flow.unit_group, flow.default_unit)
+        if not all(value and math.isfinite(value) and value > 0 for value in (source, target)):
+            raise InventoryUnitError(
+                f"Cannot convert inventory flow {key.flow_uuid} from {key.canonical_unit} to {flow.default_unit}"
+            )
+        conversions[key_id] = source / target
+    return conversions
+
+
 def characterize_inventory(
     db: Session,
     inventory: dict[int, float],
     runtime: Ef31SparseRuntime,
 ) -> dict[str, Any]:
     """Characterize a sparse flow_key_id inventory with EF 3.1 factors."""
-    flow_key_rows = _load_flow_keys(db, sorted(inventory))
+    flow_key_rows = load_inventory_flow_keys(db, sorted(inventory))
+    uuids = {key.flow_uuid for key in flow_key_rows.values()}
+    flows = {row.flow_uuid: row for row in db.query(FlowRecord).filter(FlowRecord.flow_uuid.in_(uuids))} if uuids else {}
+    conversions = _inventory_unit_factors(db, flow_key_rows, flows)
     missing_by_uuid: dict[str, dict[str, Any]] = {}
     values = [0.0 for _ in runtime.indicator_index]
 
@@ -298,6 +342,7 @@ def characterize_inventory(
         flow_key = flow_key_rows.get(int(flow_key_id))
         if flow_key is None:
             continue
+        amount *= conversions.get(int(flow_key_id), 1.0)
         factors = runtime.cf_by_flow_uuid.get(flow_key.flow_uuid)
         if not factors:
             item = missing_by_uuid.setdefault(
@@ -306,7 +351,7 @@ def characterize_inventory(
                     "flow_uuid": flow_key.flow_uuid,
                     "flow_name": runtime.flow_name_by_uuid.get(flow_key.flow_uuid, ""),
                     "amount": 0.0,
-                    "unit": flow_key.canonical_unit,
+                    "unit": flows[flow_key.flow_uuid].default_unit if int(flow_key_id) in conversions else flow_key.canonical_unit,
                     "direction": flow_key.direction,
                     "compartment": flow_key.compartment,
                     "subcompartment": flow_key.subcompartment,
@@ -519,6 +564,7 @@ def _is_direct_sparse_candidate(graph: HybridGraph, lcia_methods: list[str] | No
         return False
     return all(
         node.node_kind == "lci_dataset"
+        and not has_embedded_lci_vector(node)
         and str(node.process_uuid or "").strip()
         and not str(node.process_uuid or "").strip().startswith("lci_")
         for node in graph.nodes
@@ -585,17 +631,6 @@ def _resolve_runtime_dir(root: Path) -> Path | None:
     if not (artifact_dir / "lcia_factors.csv").exists():
         return None
     return artifact_dir
-
-
-def _load_flow_keys(db: Session, flow_key_ids: list[int]) -> dict[int, LciBiosphereFlowKey]:
-    if not flow_key_ids:
-        return {}
-    return {
-        int(row.flow_key_id): row
-        for row in db.query(LciBiosphereFlowKey)
-        .filter(LciBiosphereFlowKey.flow_key_id.in_(flow_key_ids))
-        .all()
-    }
 
 
 def _minimal_tiangong_like_snapshot(graph: HybridGraph) -> dict[str, Any]:

@@ -163,6 +163,56 @@ def create_flow_version_snapshot(
     return row, True
 
 
+_BUNDLE_FIELDS = (
+    "flow_uuid", "source_namespace", "source_version", "flow_name", "flow_name_en",
+    "flow_type", "default_unit", "unit_group", "flow_property_uuid", "flow_property_version",
+    "unit_group_uuid", "unit_group_version",
+)
+
+
+def bundle_flow_snapshots(db: Session, graph: dict) -> dict[str, list[dict]]:
+    """Carry only immutable revisions referenced by the exported canvas."""
+    identities = {
+        port_flow_identity(port)[:3]
+        for node in graph.get("nodes") or []
+        for side in ("inputs", "outputs", "emissions")
+        for port in node.get(side) or []
+        if isinstance(port, dict) and (port.get("flow_version") or port.get("flowVersion"))
+    }
+    result = {}
+    for uuid, namespace, version in sorted(identities):
+        if (namespace, version) == (TG_LEGACY_NAMESPACE, TG_LEGACY_VERSION):
+            continue
+        snapshot = get_flow_version(db, flow_uuid=uuid, source_namespace=namespace, source_version=version)
+        if snapshot is not None:
+            payload = {key: getattr(snapshot, key) for key in _BUNDLE_FIELDS}
+            result.setdefault(uuid, []).append({**payload, "content_hash": flow_snapshot_content_hash(payload)})
+    return result
+
+
+def restore_bundle_flow_snapshots(db: Session, uuid: str, rows: object) -> None:
+    if rows is None:
+        return
+    if not isinstance(rows, list):
+        raise ValueError("Invalid bundled flow snapshots")
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict) or any(
+            row.get(key) is not None and not isinstance(row[key], str) for key in _BUNDLE_FIELDS
+        ):
+            raise ValueError("Invalid bundled flow snapshot")
+        payload = {key: row.get(key) for key in _BUNDLE_FIELDS}
+        identity = (payload["source_namespace"], payload["source_version"])
+        if (payload["flow_uuid"] != uuid or not all(v and v.strip() == v for v in identity)
+                or identity == (TG_LEGACY_NAMESPACE, TG_LEGACY_VERSION) or identity in seen
+                or not payload["default_unit"] or not payload["unit_group"]
+                or row.get("content_hash") != flow_snapshot_content_hash(payload)):
+            raise ValueError(f"Invalid bundled flow snapshot for {uuid}")
+        seen.add(identity)
+        record = {**payload, **{"tidas_" + k: payload[k] for k in _BUNDLE_FIELDS[-4:]}}
+        create_flow_version_snapshot(db, flow_record=record, source_namespace=identity[0], source_version=identity[1])
+
+
 def backfill_tg_legacy_flow_versions(db: Session) -> int:
     """Deprecated: mutable catalog rows cannot prove immutable TG 1.0 semantics.
 

@@ -8,9 +8,9 @@
   type NodeChange,
   type XYPosition,
 } from "@xyflow/react";
-import { create } from "zustand";
+import { create, type StoreApi } from "zustand";
 import { processLibrary } from "../data/processLibrary";
-import type { LcaEdgeData, LcaExchange, LcaGraphPayload } from "../model/exchange";
+import { portsForDirection, type LcaEdgeData, type LcaExchange, type LcaGraphPayload } from "../model/exchange";
 import type { FlowPort, LcaNodeData, LcaProcessTemplate, LciRole, ProcessMode } from "../model/node";
 import type { PublishedPtsShell } from "../services/publishedPtsCatalog";
 import { flowPortIdentityKey, flowPortsAreVersionCompatible } from "../model/flowVersionIdentity";
@@ -184,7 +184,20 @@ type HandleValidationIssue = {
   suggested_target_port_id?: string;
 };
 
+type EditSnapshot = {
+  canvases: Record<string, CanvasGraph>;
+  pendingEdges: PendingEdgeItem[];
+};
+
+type EditHistory = { past: EditSnapshot[]; future: EditSnapshot[]; group?: symbol };
+const emptyEditHistory = (): EditHistory => ({ past: [], future: [] });
+
 type LcaGraphState = {
+  editHistory: EditHistory;
+  dragGroup?: symbol;
+  undoEdit: () => void;
+  redoEdit: () => void;
+  deleteElements: (nodeIds: string[], edgeIds: string[]) => void;
   functionalUnit: string;
   sourceMetadata: Record<string, unknown>;
   uiLanguage: "zh" | "en";
@@ -226,7 +239,7 @@ type LcaGraphState = {
   clearDraggingSubgraph: () => void;
   onNodesChange: (changes: NodeChange<Node<LcaNodeData>>[]) => void;
   onEdgesChange: (changes: EdgeChange<Edge<LcaEdgeData>>[]) => void;
-  onConnect: (connection: Connection) => void;
+  onConnect: (connection: Connection, group?: symbol) => void;
   flushPendingEdges: () => void;
   applyHandleValidationIssues: (issues: HandleValidationIssue[]) => void;
   rebindRootEdgeHandles: () => void;
@@ -275,9 +288,29 @@ type LcaGraphState = {
     nextTotal: number,
     externalSaleAmount?: number,
     preserveInputs?: boolean,
+    sourcePortId?: string,
   ) => void;
   setFlowBalanceEdgeAmount: (edgeId: string, nextAmount: number) => void;
-  setFlowBalanceUnit: (sourceNodeId: string, flowUuid: string, nextUnit: string) => void;
+  setFlowBalanceUnit: (
+    sourceNodeId: string,
+    flowUuid: string,
+    nextUnit: string,
+    sourcePortId?: string,
+    targetUnitsByEdgeId?: Record<string, string>,
+  ) => void;
+  applyFlowBalance: (edgeId: string, balance: {
+    sourceAmount: number;
+    externalSaleAmount: number;
+    unit: string;
+    inputs: ReadonlyArray<{ edgeId: string; amount: number; unit: string }>;
+  }) => boolean;
+  setWasteTreatmentBalance: (edgeId: string, balance: {
+    sourceAmount: number;
+    inputAmount: number;
+    externalSaleAmount: number;
+    unit: string;
+    inputUnit: string;
+  }) => void;
   closeInspector: (options?: { requireProductConfirm?: boolean }) => void;
   setConnectionHint: (hint?: string) => void;
   clearConnectionHint: () => void;
@@ -305,7 +338,14 @@ type LcaGraphState = {
     sourceNodeId: string,
     outputPortId: string,
     targetKind: "unit_process" | "market_process" | "pts_module" | "lci_dataset",
+    position?: XYPosition,
   ) => void;
+  createAndLinkInputSource: (targetNodeId: string, inputPortId: string, position: XYPosition) => void;
+  addCanvasFlow: (
+    port: FlowPort,
+    position: XYPosition,
+    target?: { nodeId: string; direction: "input" | "output" },
+  ) => string | null;
   addBlankUnitProcess: () => void;
   addBlankMarketProcess: () => void;
   addBlankPts: () => void;
@@ -353,6 +393,7 @@ type LcaGraphState = {
   importGraph: (graph: LcaGraphPayload) => void;
   getBalancedWarningsForCanvas: (
     canvasId: string,
+    unitFactors?: ReadonlyMap<string, number>,
   ) => Array<{
     flowUuid: string;
     flowName: string;
@@ -362,7 +403,7 @@ type LcaGraphState = {
     processNames: string[];
     reason?: string;
   }>;
-  getBalancedWarnings: () => Array<{
+  getBalancedWarnings: (unitFactors?: ReadonlyMap<string, number>) => Array<{
     flowUuid: string;
     flowName: string;
     outputTotal: number;
@@ -418,8 +459,6 @@ const RULE_HINTS = {
   productToProductForbidden: `无法连线：产品流不能直接连接到产品流。`,
   nonProductToNonProductForbidden: `无法连线：非产品中间流不能直接连接到非产品中间流。`,
   nonProductOneToOneOnly: `无法连线：非产品中间流只能关联唯一产品中间流。`,
-  needMarketForMultiSource: `无法连线：多源汇聚到单一输入时请使用市场过程。`,
-  needMarketForManyToMany: `无法连线：多源与多汇并存时请插入市场过程。`,
   marketSingleFlowOnly: `无法连线：市场过程只能处理单一中间流 UUID。`,
   marketInputRequiresProductSource: `无法连线：市场过程输入只能连接已定义为产品的来源端口。`,
   invalidFlowUuid: `无法连线：流 UUID 缺失或非法，请先从数据库引用中间流或基本流。`,
@@ -530,6 +569,7 @@ const setActiveCanvas = (
   const previousRelations = state.activeCanvasId === nextCanvasId ? state.graphRelations : undefined;
   const graphRelations = buildGraphRelations(active.nodes, active.edges, previousRelations);
   return {
+    ...(state.activeCanvasId !== nextCanvasId ? { editHistory: emptyEditHistory(), dragGroup: undefined } : {}),
     canvases: nextCanvases,
     activeCanvasId: nextCanvasId,
     activeCanvasKind: active.kind,
@@ -844,6 +884,11 @@ const buildAutoInputPort = (sourcePort: FlowPort): FlowPort => ({
   showOnNode: true,
 });
 
+const inheritedFlowMetadata = (port: FlowPort): FlowPort["metadata"] => port.metadata
+  ? Object.fromEntries(Object.entries(port.metadata).filter(([key]) =>
+    /^(catalog_|flow_|name_)/.test(key) || key === "flowType" || key === "flowSubtype"))
+  : undefined;
+
 const backfillAutoInputFlowIdentity = (canvas: CanvasGraph): CanvasGraph => {
   const nodeById = new Map(canvas.nodes.map((node) => [node.id, node]));
   const identityByTargetPort = new Map<string, FlowPort>();
@@ -945,6 +990,12 @@ const stripMarketSourceSuffix = (flowName: string): string => {
 const buildAutoOutputPortFromInput = (inputPort: FlowPort): FlowPort => ({
   id: `out_${uid().slice(0, 8)}`,
   flowUuid: inputPort.flowUuid,
+  flowSourceNamespace: inputPort.flowSourceNamespace,
+  flowVersion: inputPort.flowVersion,
+  flowPropertyUuid: inputPort.flowPropertyUuid,
+  flowPropertyVersion: inputPort.flowPropertyVersion,
+  unitGroupUuid: inputPort.unitGroupUuid,
+  unitGroupVersion: inputPort.unitGroupVersion,
   name: stripMarketSourceSuffix(inputPort.name),
   flowNameEn: inputPort.flowNameEn,
   unit: inputPort.unit,
@@ -967,6 +1018,7 @@ const getAutoNodePosition = (canvas: CanvasGraph): XYPosition => {
 
 const collectBalancedWarningsForCanvas = (
   canvas: CanvasGraph,
+  unitFactors?: ReadonlyMap<string, number>,
 ): Array<{
   flowUuid: string;
   flowName: string;
@@ -976,6 +1028,12 @@ const collectBalancedWarningsForCanvas = (
   processNames: string[];
   reason?: string;
 }> => {
+  const toReferenceAmount = (port: FlowPort, amount: number): number => {
+    const group = port.unitGroupSwitch?.sourceUnitGroup || port.unitGroup;
+    const unit = port.unitGroupSwitch?.sourceUnit || port.unit;
+    const factor = unitFactors?.get(`${group}::${unit}`);
+    return factor !== undefined && Number.isFinite(factor) && factor > 0 ? amount * factor : amount;
+  };
   const nodeById = new Map(canvas.nodes.map((node) => [node.id, node]));
   const agg = new Map<
     string,
@@ -1013,7 +1071,9 @@ const collectBalancedWarningsForCanvas = (
       processNames: new Set<string>(),
     };
     const targetPort = resolveEdgeBoundaryPort(nodeById, edge, "target");
-    row.inputs += portAmountInFlowBasis(targetPort) || edge.data?.consumerAmount || edge.data?.amount || 0;
+    row.inputs += targetPort
+      ? toReferenceAmount(targetPort, portAmountInFlowBasis(targetPort))
+      : edge.data?.consumerAmount ?? edge.data?.amount ?? 0;
     const sourcePortId = parseHandlePortId(edge.sourceHandle ?? undefined, "out:");
     const sourcePort =
       sourceNode.data.outputs.find((p) => p.id === sourcePortId) ??
@@ -1022,11 +1082,11 @@ const collectBalancedWarningsForCanvas = (
       const sourceKey = `${sourceNode.id}::${sourcePort.id}`;
       if (!row.outputKeys.has(sourceKey)) {
         row.outputKeys.add(sourceKey);
-        row.outputs += portAmountInFlowBasis(sourcePort);
+        row.outputs += toReferenceAmount(sourcePort, portAmountInFlowBasis(sourcePort));
       }
       if (!row.externalSaleKeys.has(sourceKey)) {
         row.externalSaleKeys.add(sourceKey);
-        row.externalSales += portExternalSaleAmountInFlowBasis(sourcePort);
+        row.externalSales += toReferenceAmount(sourcePort, portExternalSaleAmountInFlowBasis(sourcePort));
       }
     }
     row.processNames.add(sourceNode.data.name);
@@ -1231,6 +1291,16 @@ const buildBlankNode = (kind: NodeCreateKind, position: XYPosition, uiLanguage: 
     position,
     data: createBlankNodeData(kind, uiLanguage),
   });
+
+const buildManualProcessNode = (canvas: CanvasGraph, position: XYPosition, language: "zh" | "en") => {
+  const maxOrdinal = canvas.nodes.reduce((max, node) => {
+    const ordinal = Number(/^(?:新建过程|New Process) (\d+)$/i.exec(node.data.name.trim())?.[1]);
+    return Number.isSafeInteger(ordinal) ? Math.max(max, ordinal) : max;
+  }, 0);
+  const node = buildBlankNode("unit_process", position, language);
+  node.data.name = `${language === "zh" ? "新建过程" : "New Process"} ${maxOrdinal + 1}`;
+  return node;
+};
 
 const buildImportedUnitProcessNode = (
   payload: ImportedUnitProcessPayload,
@@ -1555,6 +1625,52 @@ const isProductPort = (port: FlowPort | undefined): boolean => Boolean(port?.isP
 const isIntermediatePort = (port: FlowPort | undefined): boolean => Boolean(port && port.type !== "biosphere");
 const isProductIntermediate = (port: FlowPort | undefined): boolean => isIntermediatePort(port) && isProductPort(port);
 const isNonProductIntermediate = (port: FlowPort | undefined): boolean => isIntermediatePort(port) && !isProductPort(port);
+const isWasteFlowPort = (port: FlowPort): boolean => {
+  const type = [
+    port.metadata?.flow_subtype, port.metadata?.flowSubtype, port.metadata?.flow_type, port.metadata?.flowType,
+  ].find((value): value is string => typeof value === "string" && Boolean(value.trim()));
+  const normalized = type?.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  return normalized === "waste" || normalized === "waste_flow";
+};
+export const isWasteTreatmentOutputPort = (port: FlowPort | undefined): boolean =>
+  Boolean(port && port.direction === "output" && isNonProductIntermediate(port) && isWasteFlowPort(port));
+
+const usesWasteOutputPort = (edge: Edge<LcaEdgeData>, port: FlowPort): boolean =>
+  !isWasteTreatmentOutputPort(port) || parseHandlePortId(edge.sourceHandle, "out:") === port.id;
+
+const markPortAmountSpecified = (port: FlowPort): FlowPort => {
+  if (!port.metadata?.amount_missing) return port;
+  const metadata = { ...port.metadata };
+  delete metadata.amount_missing;
+  return { ...port, metadata };
+};
+
+const wasteOutputOriginId = (node: Node<LcaNodeData>, port: FlowPort): string => {
+  const visited = new Set<string>();
+  let id = port.id;
+  let origin = port.metadata?.waste_split_from_port_id;
+  while (typeof origin === "string" && origin && !visited.has(origin)) {
+    visited.add(id);
+    id = origin;
+    origin = node.data.outputs.find((item) => item.id === id)?.metadata?.waste_split_from_port_id;
+  }
+  return id;
+};
+
+const buildWasteSplitOutputPort = (node: Node<LcaNodeData>, port: FlowPort): FlowPort => ({
+  ...buildAutoOutputPortFromInput(port),
+  name: port.name,
+  isProduct: false,
+  sourceSystem: port.sourceSystem,
+  unitGroupSwitch: port.unitGroupSwitch ? {
+    ...port.unitGroupSwitch, sourceAmount: 0, sourceExternalSaleAmount: 0,
+  } : port.unitGroupSwitch,
+  metadata: {
+    ...inheritedFlowMetadata(port),
+    waste_split_from_port_id: wasteOutputOriginId(node, port),
+    amount_missing: true,
+  },
+});
 const hasIntermediateProductPort = (node: Node<LcaNodeData> | undefined): boolean =>
   Boolean(
     node &&
@@ -1566,16 +1682,12 @@ const hasIntermediateProductPort = (node: Node<LcaNodeData> | undefined): boolea
 const getRelationViolationHint = (params: {
   sourcePort: FlowPort;
   targetPort: FlowPort;
-  targetNode: Node<LcaNodeData>;
-  existingIncomingFromOtherSources: number;
   existingOutgoingToOtherTargets: number;
   targetInputOccupiedByOtherSource?: boolean;
 }): string | undefined => {
   const {
     sourcePort,
     targetPort,
-    targetNode,
-    existingIncomingFromOtherSources,
     existingOutgoingToOtherTargets,
     targetInputOccupiedByOtherSource,
   } = params;
@@ -1589,14 +1701,6 @@ const getRelationViolationHint = (params: {
     return RULE_HINTS.nonProductOneToOneOnly;
   }
   if (isNonProductIntermediate(sourcePort) && isProductIntermediate(targetPort) && existingOutgoingToOtherTargets > 0) {
-    return RULE_HINTS.nonProductOneToOneOnly;
-  }
-  if (
-    isProductIntermediate(sourcePort) &&
-    isNonProductIntermediate(targetPort) &&
-    existingIncomingFromOtherSources > 0 &&
-    !isMarketProcessNode(targetNode)
-  ) {
     return RULE_HINTS.nonProductOneToOneOnly;
   }
   return undefined;
@@ -1655,11 +1759,9 @@ const getConnectionRuleHint = (params: {
   if (isMarketProcessNode(targetNode) && !isProductIntermediate(sourcePort)) {
     return RULE_HINTS.marketInputRequiresProductSource;
   }
-  const existingIncomingFromOtherSources = edges.filter(
-    (edge) => edge.target === targetNode.id && edge.data?.flowUuid === sourcePort.flowUuid && edge.source !== sourceNode.id,
-  ).length;
   const existingOutgoingToOtherTargets = edges.filter(
-    (edge) => edge.source === sourceNode.id && edge.data?.flowUuid === sourcePort.flowUuid && edge.target !== targetNode.id,
+    (edge) => edge.source === sourceNode.id && edge.data?.flowUuid === sourcePort.flowUuid &&
+      edge.target !== targetNode.id && usesWasteOutputPort(edge, sourcePort),
   ).length;
   const targetInputOccupiedByOtherSource = edges.some(
     (edge) =>
@@ -1670,14 +1772,12 @@ const getConnectionRuleHint = (params: {
   return getRelationViolationHint({
     sourcePort,
     targetPort,
-    targetNode,
-    existingIncomingFromOtherSources,
     existingOutgoingToOtherTargets,
     targetInputOccupiedByOtherSource,
   });
 };
 
-const parseHandlePortId = (handleId: string | null | undefined, prefix: "in:" | "out:"): string | undefined => {
+export const parseHandlePortId = (handleId: string | null | undefined, prefix: "in:" | "out:"): string | undefined => {
   if (!handleId) {
     return undefined;
   }
@@ -1865,6 +1965,8 @@ const resolveEdgeDataByNodes = (
   const quantityMode = nodeQuantityMode === "dual" ? "dual" : edge.data?.quantityMode ?? nodeQuantityMode;
   const consumerFromTarget = targetPort && Number.isFinite(targetPort.amount) ? targetPort.amount : undefined;
   const providerFromSource = sourcePort && Number.isFinite(sourcePort.amount) ? sourcePort.amount : undefined;
+  const splitWasteDemand = sameFlowMatch && isWasteTreatmentOutputPort(sourcePort) &&
+    Boolean(sourcePort.metadata?.waste_split_from_port_id) && isProductIntermediate(targetPort);
 
   let amount = 0;
   let providerAmount = 0;
@@ -1877,17 +1979,16 @@ const resolveEdgeDataByNodes = (
     providerAmount = edge.data?.providerAmount ?? providerFromSource ?? consumerAmount;
     amount = consumerAmount;
   } else if (quantityMode === "dual") {
-    consumerAmount =
-      consumerFromTarget ??
-      edge.data?.consumerAmount ??
-      edge.data?.amount ??
-      providerFromSource ??
-      edge.data?.providerAmount ??
-      0;
+    // A split route's demand is independent of the existing treatment batch size.
+    consumerAmount = splitWasteDemand
+      ? edge.data?.consumerAmount ?? edge.data?.amount ?? 0
+      : consumerFromTarget ?? edge.data?.consumerAmount ?? edge.data?.amount ??
+        providerFromSource ?? edge.data?.providerAmount ?? 0;
     providerAmount = providerFromSource ?? edge.data?.providerAmount ?? edge.data?.amount ?? consumerAmount;
     amount = consumerAmount;
   } else {
     amount =
+      (splitWasteDemand ? providerFromSource : undefined) ??
       consumerFromTarget ??
       edge.data?.amount ??
       edge.data?.consumerAmount ??
@@ -1898,6 +1999,9 @@ const resolveEdgeDataByNodes = (
     consumerAmount = amount;
   }
 
+  const usesSplitOutputUnit = splitWasteDemand && quantityMode === "single";
+  const usesTargetAmount = sameFlowMatch && consumerFromTarget !== undefined && !usesSplitOutputUnit;
+  const hasSeparateUnits = usesTargetAmount && quantityMode === "dual";
   return {
     sourcePort,
     targetPort,
@@ -1908,13 +2012,14 @@ const resolveEdgeDataByNodes = (
       amount,
       providerAmount,
       consumerAmount,
-      unit: edge.data?.unit ?? sourcePort?.unit ?? targetPort?.unit ?? "kg",
+      unit: (usesSplitOutputUnit && sourcePort.unit) || (usesTargetAmount && targetPort.unit) ||
+        edge.data?.unit || sourcePort.unit || targetPort.unit || "kg",
       type: edge.data?.type ?? sourcePort?.type ?? targetPort?.type ?? "technosphere",
       allocation: edge.data?.allocation ?? "none",
       dbMapping: edge.data?.dbMapping,
       consumerFlowUuid: edge.data?.consumerFlowUuid,
-      providerUnit: edge.data?.providerUnit,
-      consumerUnit: edge.data?.consumerUnit,
+      providerUnit: hasSeparateUnits ? sourcePort.unit : edge.data?.providerUnit,
+      consumerUnit: hasSeparateUnits ? targetPort.unit : edge.data?.consumerUnit,
       intermediateFlowLinkRuleId: edge.data?.intermediateFlowLinkRuleId,
       intermediateFlowLinkFactor: edge.data?.intermediateFlowLinkFactor,
     },
@@ -2281,6 +2386,7 @@ const updateNodePortAmountByFlow = (
   flowUuid: string,
   amount: number,
   preferredPortId?: string,
+  explicitlySpecified = false,
 ): Node<LcaNodeData> => {
   const key = direction === "input" ? "inputs" : "outputs";
   const ports = node.data[key];
@@ -2294,7 +2400,11 @@ const updateNodePortAmountByFlow = (
   if (targetIndex < 0) {
     return node;
   }
-  const nextPorts = ports.map((p, idx) => (idx === targetIndex ? { ...p, amount } : p));
+  const nextPorts = ports.map((port, index) => {
+    if (index !== targetIndex) return port;
+    const updated = { ...port, amount };
+    return explicitlySpecified ? markPortAmountSpecified(updated) : updated;
+  });
   return {
     ...node,
     data: {
@@ -2388,8 +2498,15 @@ const ensureNodePortVisibleByFlow = (
   };
 };
 
-const getFanoutEdges = (canvas: CanvasGraph, sourceNodeId: string, flowUuid: string): Array<Edge<LcaEdgeData>> =>
-  canvas.edges.filter((edge) => edge.source === sourceNodeId && edge.data?.flowUuid === flowUuid);
+const getFanoutEdges = (
+  canvas: CanvasGraph,
+  sourceNodeId: string,
+  flowUuid: string,
+  sourcePortId?: string,
+): Array<Edge<LcaEdgeData>> => canvas.edges.filter((edge) =>
+  edge.source === sourceNodeId && edge.data?.flowUuid === flowUuid &&
+  (!sourcePortId || parseHandlePortId(edge.sourceHandle, "out:") === sourcePortId),
+);
 
 const resolveNodeWidth = (node: Node<LcaNodeData>): number => {
   const width = typeof node.width === "number" && Number.isFinite(node.width) ? node.width : undefined;
@@ -2522,8 +2639,164 @@ const rootCanvas: CanvasGraph = {
   edges: [],
 };
 
+// Canvases use immutable updates, so unchanged nodes can be shared by up to 20 edits.
+// Only explicit model commands enter history. Layout measurements, selection,
+// hydration and the later flush of an already recorded connection do not.
+const editSnapshot = ({ canvases, pendingEdges }: LcaGraphState): EditSnapshot => ({ canvases, pendingEdges });
+const recordGraphEdit = (
+  set: StoreApi<LcaGraphState>["setState"],
+  change: (state: LcaGraphState) => Partial<LcaGraphState>,
+  group?: symbol,
+) => set(state => {
+  const next = change(state);
+  if (next === state || (!next.canvases && !next.pendingEdges) ||
+    (next.canvases === state.canvases && !next.pendingEdges)) return next;
+  const { past, group: previous } = state.editHistory;
+  if (group && group === previous) return next;
+  return {
+    ...next,
+    editHistory: { past: [...past.slice(-19), editSnapshot(state)], future: [], group },
+  };
+});
+
+const stepEditHistory = (state: LcaGraphState, direction: "past" | "future"): Partial<LcaGraphState> => {
+  const history = state.editHistory;
+  const target = history[direction].at(-1);
+  if (!target || state.isNodeDragging || !target.canvases[state.activeCanvasId]) return state;
+  const opposite = direction === "past" ? "future" : "past";
+  const canvas = target.canvases[state.activeCanvasId];
+  const restored = {
+    ...canvas,
+    nodes: canvas.nodes.map(node => node.selected || node.dragging ? { ...node, selected: false, dragging: false } : node),
+    edges: canvas.edges.map(edge => edge.selected ? { ...edge, selected: false } : edge),
+  };
+  return {
+    ...setActiveCanvas(state, { ...target.canvases, [canvas.id]: restored }, canvas.id),
+    editHistory: {
+      ...history, group: undefined,
+      [direction]: history[direction].slice(0, -1),
+      [opposite]: [...history[opposite], editSnapshot(state)],
+    },
+    pendingEdges: target.pendingEdges,
+    pendingAutoConnect: false, pendingPtsCompileNodeId: undefined, deferredBalanceEdgeId: undefined,
+    connectionHint: undefined, connectionFix: undefined, inspectorOpen: false,
+    flowBalanceDialog: { open: false }, ptsPortEditor: { open: false },
+  };
+};
+
+const connectExistingWasteTreatment = (
+  state: LcaGraphState,
+  source: Node<LcaNodeData>,
+  target: Node<LcaNodeData>,
+  output: FlowPort,
+  targetPortId: string | undefined,
+  edges: Edge<LcaEdgeData>[],
+): Partial<LcaGraphState> | undefined => {
+  if (source.hidden || target.hidden || source.data.importMode === "locked" || target.data.importMode === "locked") {
+    return { connectionHint: state.uiLanguage === "zh"
+      ? "无法连线：请选择可编辑的废物输出与处理过程。"
+      : "Cannot connect: choose an editable waste output and treatment process." };
+  }
+  const outgoing = edges.filter((edge) => edge.source === source.id && edge.data?.flowUuid === output.flowUuid);
+  const origin = wasteOutputOriginId(source, output);
+  const alreadyBound = outgoing.some((edge) => {
+    if (edge.target !== target.id || (targetPortId && parseHandlePortId(edge.targetHandle, "in:") !== targetPortId)) {
+      return false;
+    }
+    const boundPortId = parseHandlePortId(edge.sourceHandle, "out:");
+    const boundPort = source.data.outputs.find((port) => port.id === boundPortId);
+    return boundPort && wasteOutputOriginId(source, boundPort) === origin;
+  });
+  if (alreadyBound) return state;
+  if (!outgoing.some((edge) => parseHandlePortId(edge.sourceHandle, "out:") === output.id)) return undefined;
+
+  const incomingForPort = (port: FlowPort) => edges.filter(
+    (edge) => edge.target === target.id && parseHandlePortId(edge.targetHandle, "in:") === port.id,
+  );
+  const canUseInput = (port: FlowPort) => (isProductIntermediate(port) ||
+    (isNonProductIntermediate(port) && isWasteFlowPort(port) && !hasIntermediateProductPort(target))) &&
+    flowPortsAreVersionCompatible(output, port) &&
+    port.metadata?.sourceKind !== "background_dataset" && port.metadata?.supplySource !== "background_dataset" &&
+    !incomingForPort(port).some((edge) => state.nodes.some((node) => node.id === edge.source && node.hidden));
+  const existingInput = targetPortId
+    ? target.data.inputs.find((port) => port.id === targetPortId && canUseInput(port))
+    : target.data.inputs.find((port) => canUseInput(port) && incomingForPort(port).length === 0);
+  if (targetPortId && !existingInput) {
+    return { connectionHint: state.uiLanguage === "zh"
+      ? "无法连线：请选择相同流和版本的废物处理输入。"
+      : "Cannot connect: choose a waste treatment input with the same flow and version." };
+  }
+
+  const split = buildWasteSplitOutputPort(source, output);
+  const input: FlowPort = existingInput ? (
+    existingInput.isProduct && existingInput.showOnNode ? existingInput : { ...existingInput, isProduct: true, showOnNode: true }
+  ) : {
+    ...buildAutoInputPort(split),
+    isProduct: true,
+    sourceSystem: split.sourceSystem,
+    metadata: { ...inheritedFlowMetadata(split), amount_missing: true },
+  };
+  const edge: Edge<LcaEdgeData> = {
+    id: `edge_${uid()}`,
+    source: source.id,
+    target: target.id,
+    sourceHandle: `out:${split.id}`,
+    targetHandle: `in:${input.id}`,
+    type: "lcaExchange",
+    data: {
+      flowUuid: split.flowUuid,
+      flowName: split.name,
+      quantityMode: resolveQuantityMode(source, target),
+      amount: 0,
+      providerAmount: 0,
+      consumerAmount: 0,
+      unit: split.unit,
+      type: split.type,
+      allocation: "physical",
+    },
+  };
+  const updated = updateActiveCanvas(state, (canvas) => ({
+    ...canvas,
+    nodes: canvas.nodes.map((node) => {
+      if (node.id === source.id) return { ...node, data: { ...node.data, outputs: [...node.data.outputs, split] } };
+      if (node.id === target.id && input !== existingInput) {
+        const inputs = existingInput
+          ? node.data.inputs.map((port) => port.id === input.id ? input : port)
+          : [...node.data.inputs, input];
+        return { ...node, data: { ...node.data, inputs } };
+      }
+      return node;
+    }),
+  }));
+  return {
+    ...updated,
+    pendingEdges: enqueuePendingEdge(state.pendingEdges, {
+      canvasId: state.activeCanvasId, edge, openBalanceEditor: false,
+    }),
+    connectionHint: undefined,
+  };
+};
+
 export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
-  functionalUnit: "1 kg 对二甲苯",
+  editHistory: emptyEditHistory(),
+  undoEdit: () => set(state => stepEditHistory(state, "past")),
+  redoEdit: () => set(state => stepEditHistory(state, "future")),
+  deleteElements: (nodeIds, edgeIds) => recordGraphEdit(set, state => {
+    const removedNodes = new Set(nodeIds);
+    const removedEdges = new Set(edgeIds);
+    const keep = (edge: Edge) => !removedEdges.has(edge.id) && !removedNodes.has(edge.source) && !removedNodes.has(edge.target);
+    return {
+      ...updateActiveCanvas(state, canvas => pruneDetachedMarketInputs(repairCanvasEdgeHandles({
+        ...canvas,
+        nodes: canvas.nodes.filter(node => !removedNodes.has(node.id)),
+        edges: canvas.edges.filter(keep),
+      }))),
+      pendingEdges: state.pendingEdges.filter(item => item.canvasId !== state.activeCanvasId || keep(item.edge)),
+      selection: { nodeIds: [], edgeIds: [] },
+      inspectorOpen: false,
+    };
+  }),
+  functionalUnit: "",
   sourceMetadata: {},
   uiLanguage: resolveInitialUiLanguage(),
   flowAnimationEnabled: true,
@@ -2567,7 +2840,9 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
   setEdgeRoutingStyle: (style) => set(() => ({ edgeRoutingStyle: style })),
   setAutoPopupEnabled: (enabled) => set(() => ({ autoPopupEnabled: enabled })),
   setUnitAutoScaleEnabled: (enabled) => set(() => ({ unitAutoScaleEnabled: enabled })),
-  setNodeDragging: (dragging) => set((state) => (state.isNodeDragging === dragging ? state : { isNodeDragging: dragging })),
+  setNodeDragging: (dragging) => set(state => state.isNodeDragging === dragging ? state : {
+    isNodeDragging: dragging, dragGroup: dragging ? Symbol("drag") : undefined,
+  }),
   setDraggingSubgraph: (nodeIds) =>
     set((state) => {
       const draggingNodeIds = new Set(nodeIds.filter(Boolean));
@@ -2593,13 +2868,19 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       }
       return { viewport };
     }),
-  onNodesChange: (changes) =>
-    set((state) =>
-      updateActiveCanvas(state, (canvas) => ({
-        ...canvas,
-        nodes: applyNodeChanges(changes, canvas.nodes),
-      })),
-    ),
+  onNodesChange: (changes) => {
+    const update = (state: LcaGraphState) => updateActiveCanvas(state, canvas => ({
+      ...canvas, nodes: applyNodeChanges(changes, canvas.nodes),
+    }));
+    const state = get();
+    const moved = changes.some(change => {
+      if (change.type !== "position" || !change.position) return false;
+      const current = state.graphRelations.nodeById.get(change.id)?.position;
+      return current && (change.position.x !== current.x || change.position.y !== current.y);
+    });
+    if (moved) recordGraphEdit(set, update, state.dragGroup);
+    else set(update);
+  },
   onEdgesChange: (changes) =>
     set((state) =>
       updateActiveCanvas(state, (canvas) => {
@@ -2610,9 +2891,13 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
         return pruneDetachedMarketInputs(repaired);
       }),
     ),
-  onConnect: (connection) =>
-    set((state) => {
+  onConnect: (connection, group) =>
+    recordGraphEdit(set, (state) => {
       const active = state.canvases[state.activeCanvasId];
+      const connectionEdges = [
+        ...active.edges,
+        ...state.pendingEdges.filter((item) => item.canvasId === active.id).map((item) => item.edge),
+      ];
       if (!connection.source || !connection.target) {
         return { connectionHint: RULE_HINTS.missingNode };
       }
@@ -2699,16 +2984,31 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
         ? parseHandlePortId(explicitConsumerHandle, "in:")
         : undefined;
       const explicitPort = explicitPortId ? nextConsumerNode.data.inputs.find((p) => p.id === explicitPortId) : undefined;
+      if (!sourceStartsFromInput && isWasteTreatmentOutputPort(providerPort) &&
+          consumerNode.data.nodeKind === "unit_process" && !isMarketProcessNode(consumerNode)) {
+        const wasteRoute = connectExistingWasteTreatment(
+          state, providerNode, consumerNode, providerPort, explicitPortId, connectionEdges,
+        );
+        if (wasteRoute) return wasteRoute;
+      }
+      const existing = connectionEdges.some((edge) =>
+        edge.source === nextProviderNode.id && edge.target === nextConsumerNode.id &&
+        parseHandlePortId(edge.sourceHandle, "out:") === providerPort.id &&
+        parseHandlePortId(edge.targetHandle, "in:") === explicitPortId,
+      );
+      if (existing) {
+        return { connectionHint: undefined };
+      }
       const explicitOccupiedByAnyEdge =
         Boolean(explicitPortId) &&
-        active.edges.some(
+        connectionEdges.some(
           (edge) =>
             edge.target === nextConsumerNode.id && parseHandlePortId(edge.targetHandle ?? undefined, "in:") === explicitPortId,
         );
       const explicitOccupied = isMarketProcessNode(nextConsumerNode)
         ? explicitOccupiedByAnyEdge
         : Boolean(explicitPortId) &&
-          active.edges.some(
+          connectionEdges.some(
             (edge) =>
               edge.target === nextConsumerNode.id &&
               parseHandlePortId(edge.targetHandle ?? undefined, "in:") === explicitPortId &&
@@ -2727,7 +3027,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
         }
       }
       if (!targetHandle && !forceCreateMarketInputRow) {
-        targetHandle = getTargetHandle(nextConsumerNode, providerPort, active.edges);
+        targetHandle = getTargetHandle(nextConsumerNode, providerPort, connectionEdges);
         if (targetHandle) {
           const matchedPortId = parseHandlePortId(targetHandle, "in:");
           nextConsumerNode = ensureNodePortVisibleByFlow(nextConsumerNode, "input", providerPort.flowUuid, matchedPortId);
@@ -2748,7 +3048,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
         }
       }
       if (!targetHandle) {
-        const sourceHasSameFlowLinks = active.edges.some(
+        const sourceHasSameFlowLinks = connectionEdges.some(
           (edge) =>
             (edge.source === nextProviderNode.id || edge.target === nextProviderNode.id) &&
             edge.data?.flowUuid === providerPort.flowUuid,
@@ -2801,7 +3101,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
         didAutoCreateTargetInput = true;
       }
       if (!hasInputHandleId(nextConsumerNode, targetHandle)) {
-        const fallbackHandle = getTargetHandle(nextConsumerNode, providerPort, active.edges);
+        const fallbackHandle = getTargetHandle(nextConsumerNode, providerPort, connectionEdges);
         if (hasInputHandleId(nextConsumerNode, fallbackHandle)) {
           targetHandle = fallbackHandle;
         } else {
@@ -2840,32 +3140,24 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
         };
       }
 
-      const existingAtSameInputPort = active.edges.find(
+      const existingAtSameInputPort = connectionEdges.some(
         (edge) =>
           edge.target === nextConsumerNode.id &&
-          parseHandlePortId(edge.targetHandle ?? undefined, "in:") === targetPort.id &&
-          edge.source !== nextProviderNode.id,
+          parseHandlePortId(edge.targetHandle ?? undefined, "in:") === targetPort.id,
       );
 
-      const incomingSameFlowToTarget = active.edges.filter(
-        (edge) =>
-          edge.target === nextConsumerNode.id &&
-          edge.data?.flowUuid === providerPort.flowUuid &&
-          edge.source !== nextProviderNode.id,
-      );
-      const outgoingSameFlowFromProvider = active.edges.filter(
+      const outgoingSameFlowFromProvider = connectionEdges.filter(
         (edge) =>
           edge.source === nextProviderNode.id &&
           edge.data?.flowUuid === providerPort.flowUuid &&
-          edge.target !== nextConsumerNode.id,
+          edge.target !== nextConsumerNode.id &&
+          usesWasteOutputPort(edge, providerPort),
       );
       const relationHint = getRelationViolationHint({
         sourcePort: providerPort,
         targetPort,
-        targetNode: nextConsumerNode,
-        existingIncomingFromOtherSources: incomingSameFlowToTarget.length,
         existingOutgoingToOtherTargets: outgoingSameFlowFromProvider.length,
-        targetInputOccupiedByOtherSource: Boolean(existingAtSameInputPort),
+        targetInputOccupiedByOtherSource: existingAtSameInputPort,
       });
       if (relationHint) {
         return { connectionHint: relationHint };
@@ -2896,15 +3188,8 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
         isMarketProcessNode(nextConsumerNode) && nextConsumerNode.data.mode === "normalized" && quantityMode === "dual"
           ? resolveTargetInputAmount(nextConsumerNode, targetHandle, providerPort.flowUuid, amount)
           : amount;
-      const existing = active.edges.find(
-        (edge) =>
-          edge.source === nextProviderNode.id &&
-          edge.target === nextConsumerNode.id &&
-          edge.data?.flowUuid === providerPort.flowUuid,
-      );
-
       const edge: Edge<LcaEdgeData> = {
-        id: existing?.id ?? `edge_${uid()}`,
+        id: `edge_${uid()}`,
         source: nextProviderNode.id,
         target: nextConsumerNode.id,
         sourceHandle:
@@ -2935,9 +3220,6 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
           }
           return node;
         });
-        const nextEdgesPreview = existing
-          ? canvas.edges.map((item) => (item.id === existing.id ? edge : item))
-          : [...canvas.edges, edge];
         shouldOpenBalanceEditor = shouldAutoOpenBalanceEditorForNewLink({
           state,
           sourceNode: nextProviderNode,
@@ -2945,7 +3227,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
           canvas: {
             ...canvas,
             nodes: nextNodes,
-            edges: nextEdgesPreview,
+            edges: [...connectionEdges, edge],
           },
           edge,
         });
@@ -2969,7 +3251,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
           : undefined,
         connectionFix: undefined,
       };
-    }),
+    }, group),
   flushPendingEdges: () =>
     set((state) => {
       if (state.pendingEdges.length === 0) {
@@ -3363,7 +3645,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
   syncPtsPortsFromInternal: (_ptsNodeId) =>
     set((state) => state),
   setPtsPortExposureByFlow: (ptsNodeId, direction, flow, enabled) =>
-    set((state) => {
+    recordGraphEdit(set, (state) => {
       const root = state.canvases[ROOT_CANVAS_ID];
       const nextRoot: CanvasGraph = {
         ...root,
@@ -3470,7 +3752,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       };
     }),
   setPtsPortExposureMode: (ptsNodeId, portId, mode) =>
-    set((state) => {
+    recordGraphEdit(set, (state) => {
       const root = state.canvases[ROOT_CANVAS_ID];
       const nextRoot: CanvasGraph = {
         ...root,
@@ -3508,7 +3790,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       };
     }),
   setPtsPortVisibility: (ptsNodeId, direction, portId, visible) =>
-    set((state) => {
+    recordGraphEdit(set, (state) => {
       const root = state.canvases[ROOT_CANVAS_ID];
       const nextRoot: CanvasGraph = {
         ...root,
@@ -3549,11 +3831,11 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
         canvases: nextCanvases,
       };
     }),
-  setFlowBalanceTotal: (sourceNodeId, flowUuid, nextTotal, externalSaleAmount = 0, preserveInputs = false) =>
-    set((state) =>
+  setFlowBalanceTotal: (sourceNodeId, flowUuid, nextTotal, externalSaleAmount = 0, preserveInputs = false, sourcePortId) =>
+    recordGraphEdit(set, (state) =>
       updateActiveCanvas(state, (canvas) => {
-        const group = getFanoutEdges(canvas, sourceNodeId, flowUuid);
-        if (group.length === 0) {
+        const group = getFanoutEdges(canvas, sourceNodeId, flowUuid, sourcePortId);
+        if (group.length === 0 || !Number.isFinite(nextTotal) || !Number.isFinite(externalSaleAmount)) {
           return canvas;
         }
         const nextInternalTotal = nextTotal - externalSaleAmount;
@@ -3593,16 +3875,13 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
             });
         const nextNodes = canvas.nodes.map((node) => {
           if (node.id === sourceNodeId) {
-            const sourcePortId = parseHandlePortId(group[0].sourceHandle ?? undefined, "out:");
+            const outputId = sourcePortId ?? parseHandlePortId(group[0].sourceHandle, "out:");
             return updateNodeOutputExternalSaleByFlow(
-              updateNodePortAmountByFlow(node, "output", flowUuid, nextTotal, sourcePortId),
+              updateNodePortAmountByFlow(node, "output", flowUuid, nextTotal, outputId, true),
               flowUuid,
               externalSaleAmount,
-              sourcePortId,
+              outputId,
             );
-          }
-          if (preserveInputs) {
-            return node;
           }
           return node;
         });
@@ -3614,88 +3893,91 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       }),
     ),
   setFlowBalanceEdgeAmount: (edgeId, nextAmount) =>
-    set((state) =>
+    recordGraphEdit(set, (state) =>
       updateActiveCanvas(state, (canvas) => {
         const changedEdge = canvas.edges.find((e) => e.id === edgeId);
-        if (!changedEdge?.data?.flowUuid) {
+        if (!changedEdge?.data?.flowUuid || !Number.isFinite(nextAmount)) {
           return canvas;
         }
-        const group = getFanoutEdges(canvas, changedEdge.source, changedEdge.data.flowUuid);
-        if (group.length === 0) {
-          return canvas;
-        }
-        const nextEdges = canvas.edges.map((edge) =>
-          edge.id === edgeId
-            ? {
-                ...edge,
-                data: {
-                  ...edge.data,
-                  quantityMode:
-                    isBalancedUnitNode(canvas.nodes.find((n) => n.id === edge.source)) &&
-                    isBalancedUnitNode(canvas.nodes.find((n) => n.id === edge.target))
-                      ? "single"
-                      : edge.data?.quantityMode ?? "dual",
-                  amount: nextAmount,
-                  providerAmount: nextAmount,
-                  consumerAmount: nextAmount,
-                } as LcaEdgeData,
-              }
-            : edge,
+        const nodeById = new Map(canvas.nodes.map((node) => [node.id, node]));
+        const route = resolveEdgeDataByNodes(changedEdge, nodeById);
+        if (!route) return canvas;
+        const { sourcePort, targetPort } = route;
+        const routes = getFanoutEdges(canvas, changedEdge.source, sourcePort.flowUuid, sourcePort.id)
+          .map((edge) => ({ id: edge.id, data: resolveEdgeDataByNodes(edge, nodeById)?.data }));
+        const recalculateSource = routes.length > 0 && routes.every(({ data }) =>
+          data?.quantityMode === "single" && data.unit === sourcePort.unit,
         );
-        const nextTotal = group.reduce(
-          (sum, edge) => sum + (edge.id === edgeId ? nextAmount : edge.data?.amount ?? 0),
-          0,
-        );
-        const sourcePortId = parseHandlePortId(changedEdge.sourceHandle ?? undefined, "out:");
-        const sourceNode = canvas.nodes.find((node) => node.id === changedEdge.source);
-        const sourcePort =
-          sourceNode?.data.outputs.find((p) => p.id === sourcePortId) ??
-          sourceNode?.data.outputs.find((p) => p.flowUuid === (changedEdge.data?.flowUuid ?? ""));
-        const externalSaleAmount = sourcePort?.externalSaleAmount ?? 0;
+        const consumerAmount = sourcePort.flowUuid === targetPort.flowUuid
+          ? nextAmount
+          : nextAmount * (route.data.intermediateFlowLinkFactor ?? 1);
         const nextNodes = canvas.nodes.map((node) => {
-          if (node.id === changedEdge.source) {
+          if (node.id === changedEdge.target) {
+            return updateNodePortAmountByFlow(node, "input", targetPort.flowUuid, nextAmount, targetPort.id, true);
+          }
+          if (node.id === changedEdge.source && recalculateSource) {
+            const internalTotal = routes.reduce((sum, entry) =>
+              sum + (entry.id === edgeId ? consumerAmount : entry.data?.amount ?? 0), 0);
             return updateNodePortAmountByFlow(
-              node,
-              "output",
-              changedEdge.data?.flowUuid ?? "",
-              nextTotal + externalSaleAmount,
-              sourcePortId,
+              node, "output", sourcePort.flowUuid, internalTotal + (sourcePort.externalSaleAmount ?? 0), sourcePort.id,
             );
           }
           return node;
         });
+        const updatedEdge = normalizeEdgeWithNodeMap({
+          ...changedEdge,
+          data: { ...changedEdge.data, amount: consumerAmount, consumerAmount },
+        }, new Map(nextNodes.map((node) => [node.id, node])));
+        if (!updatedEdge?.data) return canvas;
+        const replacement = { ...updatedEdge, data: { ...changedEdge.data, ...updatedEdge.data } };
         return {
           ...canvas,
           nodes: nextNodes,
-          edges: nextEdges,
+          edges: canvas.edges.map((edge) => edge.id === edgeId ? replacement : edge),
         };
       }),
     ),
-  setFlowBalanceUnit: (sourceNodeId, flowUuid, nextUnit) =>
-    set((state) =>
+  setFlowBalanceUnit: (sourceNodeId, flowUuid, nextUnit, sourcePortId, targetUnitsByEdgeId) =>
+    recordGraphEdit(set, (state) =>
       updateActiveCanvas(state, (canvas) => {
-        const group = getFanoutEdges(canvas, sourceNodeId, flowUuid);
+        const group = getFanoutEdges(canvas, sourceNodeId, flowUuid, sourcePortId);
         if (group.length === 0) {
           return canvas;
         }
+        const boundInputUnits = new Map<string, Map<string, string>>();
+        for (const edge of group) {
+          const unit = targetUnitsByEdgeId?.[edge.id];
+          const inputId = parseHandlePortId(edge.targetHandle, "in:");
+          if (!unit || !inputId) continue;
+          const inputUnits = boundInputUnits.get(edge.target) ?? new Map<string, string>();
+          inputUnits.set(inputId, unit);
+          boundInputUnits.set(edge.target, inputUnits);
+        }
+        const outputId = sourcePortId ?? parseHandlePortId(group[0].sourceHandle, "out:");
+        const nextNodes = canvas.nodes.map((node) => {
+          const withOutputUnit = node.id === sourceNodeId
+            ? updateNodePortUnitByFlow(node, "output", flowUuid, nextUnit, outputId)
+            : node;
+          const inputUnits = boundInputUnits.get(node.id);
+          if (!inputUnits) return withOutputUnit;
+          const inputs = withOutputUnit.data.inputs.map((port) => {
+            const unit = inputUnits.get(port.id);
+            return unit ? { ...port, unit } : port;
+          });
+          return { ...withOutputUnit, data: { ...withOutputUnit.data, inputs } };
+        });
+        const nodeById = new Map(nextNodes.map((node) => [node.id, node]));
         const nextEdges = canvas.edges.map((edge) =>
           group.some((item) => item.id === edge.id)
             ? {
                 ...edge,
                 data: {
                   ...edge.data,
-                  unit: nextUnit,
+                  ...(targetUnitsByEdgeId ? resolveEdgeDataByNodes(edge, nodeById)?.data : { unit: nextUnit }),
                 } as LcaEdgeData,
               }
             : edge,
         );
-        const nextNodes = canvas.nodes.map((node) => {
-          if (node.id === sourceNodeId) {
-            const sourcePortId = parseHandlePortId(group[0].sourceHandle ?? undefined, "out:");
-            return updateNodePortUnitByFlow(node, "output", flowUuid, nextUnit, sourcePortId);
-          }
-          return node;
-        });
         return {
           ...canvas,
           nodes: nextNodes,
@@ -3703,6 +3985,112 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
         };
       }),
     ),
+  applyFlowBalance: (edgeId, { sourceAmount, externalSaleAmount, unit, inputs }) => {
+    let applied = false;
+    recordGraphEdit(set, (state) => {
+      const canvas = state.canvases[state.activeCanvasId];
+      const anchorEdge = canvas.edges.find((edge) => edge.id === edgeId);
+      if (!anchorEdge || !unit.trim() || !Number.isFinite(sourceAmount) ||
+          !Number.isFinite(externalSaleAmount) || externalSaleAmount < 0) return state;
+
+      const nodeById = new Map(canvas.nodes.map((node) => [node.id, node]));
+      const anchor = resolveEdgeDataByNodes(anchorEdge, nodeById);
+      if (!anchor || isWasteTreatmentOutputPort(anchor.sourcePort)) return state;
+      const sourcePort = anchor.sourcePort;
+      const group = new Map(getFanoutEdges(canvas, anchorEdge.source, sourcePort.flowUuid, sourcePort.id)
+        .map((edge) => [edge.id, edge]));
+      if (!group.has(edgeId)) return state;
+      const inputEditsByNode = new Map<string, Map<string, { amount: number; unit: string }>>();
+      for (const input of inputs) {
+        const edge = group.get(input.edgeId);
+        const route = edge && resolveEdgeDataByNodes(edge, nodeById);
+        if (!edge || !route || !input.unit.trim() || !Number.isFinite(input.amount)) return state;
+        const nodeInputs = inputEditsByNode.get(edge.target) ?? new Map<string, { amount: number; unit: string }>();
+        const previous = nodeInputs.get(route.targetPort.id);
+        if (previous && (previous.amount !== input.amount || previous.unit !== input.unit)) return state;
+        nodeInputs.set(route.targetPort.id, input);
+        inputEditsByNode.set(edge.target, nodeInputs);
+      }
+
+      const sourceChanged = sourcePort.amount !== sourceAmount || sourcePort.unit !== unit ||
+        (sourcePort.externalSaleAmount ?? 0) !== externalSaleAmount || Boolean(sourcePort.metadata?.amount_missing);
+      const nodes = canvas.nodes.map((node) => {
+        const inputEdits = inputEditsByNode.get(node.id);
+        const nextInputs = inputEdits ? node.data.inputs.map((port) => {
+          const edit = inputEdits.get(port.id);
+          if (!edit || (port.amount === edit.amount && port.unit === edit.unit && !port.metadata?.amount_missing)) {
+            return port;
+          }
+          return markPortAmountSpecified({ ...port, amount: edit.amount, unit: edit.unit });
+        }) : node.data.inputs;
+        const nextOutputs = sourceChanged && node.id === anchorEdge.source ? node.data.outputs.map((port) =>
+          port.id === sourcePort.id ? markPortAmountSpecified({ ...port, amount: sourceAmount, externalSaleAmount, unit }) : port,
+        ) : node.data.outputs;
+        return nextOutputs === node.data.outputs && nextInputs.every((port, index) => port === node.data.inputs[index])
+          ? node
+          : { ...node, data: { ...node.data, inputs: nextInputs, outputs: nextOutputs } };
+      });
+      applied = true;
+      if (nodes.every((node, index) => node === canvas.nodes[index])) return state;
+
+      const updatedNodeById = new Map(nodes.map((node) => [node.id, node]));
+      const edges = canvas.edges.map((edge) => {
+        if (!edge.data || !group.has(edge.id)) return edge;
+        const route = resolveEdgeDataByNodes(edge, updatedNodeById);
+        if (!route) return edge;
+        const { sourcePort: provider, targetPort } = route;
+        const consumerAmount = provider.flowUuid === targetPort.flowUuid
+          ? route.data.consumerAmount ?? route.data.amount
+          : targetPort.amount * (route.data.intermediateFlowLinkFactor ?? 1);
+        return {
+          ...edge,
+          data: { ...edge.data, ...route.data, amount: consumerAmount, consumerAmount },
+        };
+      });
+      return updateActiveCanvas(state, () => ({ ...canvas, nodes, edges }));
+    });
+    return applied;
+  },
+  setWasteTreatmentBalance: (edgeId, { sourceAmount, inputAmount, externalSaleAmount, unit, inputUnit }) =>
+    recordGraphEdit(set, (state) => {
+      const active = state.canvases[state.activeCanvasId];
+      const edge = active.edges.find((item) => item.id === edgeId);
+      if (!edge || !unit || !inputUnit ||
+          ![sourceAmount, inputAmount, externalSaleAmount].every((amount) => Number.isFinite(amount) && amount >= 0)) {
+        return state;
+      }
+      const nodeById = new Map(active.nodes.map((node) => [node.id, node]));
+      const route = resolveEdgeDataByNodes(edge, nodeById);
+      if (!route || !isWasteTreatmentOutputPort(route.sourcePort) || !isProductIntermediate(route.targetPort) ||
+          route.sourcePort.flowUuid !== route.targetPort.flowUuid) {
+        return state;
+      }
+      const { sourcePort, targetPort } = route;
+      return updateActiveCanvas(state, (canvas) => {
+        const nodes = canvas.nodes.map((node) => {
+          const direction = node.id === edge.source ? "output" : node.id === edge.target ? "input" : undefined;
+          if (!direction) return node;
+          const port = direction === "output" ? sourcePort : targetPort;
+          const amount = direction === "output" ? sourceAmount : inputAmount;
+          const updated = updateNodePortAmountByFlow(node, direction, port.flowUuid, amount, port.id, true);
+          const portUnit = direction === "output" ? unit : inputUnit;
+          const withUnit = updateNodePortUnitByFlow(updated, direction, port.flowUuid, portUnit, port.id);
+          return direction === "output"
+            ? updateNodeOutputExternalSaleByFlow(withUnit, port.flowUuid, externalSaleAmount, port.id)
+            : withUnit;
+        });
+        const updatedNodeById = new Map(nodes.map((node) => [node.id, node]));
+        const updatedEdge = normalizeEdgeWithNodeMap({
+          ...edge,
+          data: { ...route.data, amount: inputAmount, consumerAmount: inputAmount },
+        }, updatedNodeById);
+        return {
+          ...canvas,
+          nodes,
+          edges: canvas.edges.map((item) => item.id === edgeId ? updatedEdge ?? item : item),
+        };
+      });
+    }),
   clearConnectionHint: () =>
     set(() => ({
       connectionHint: undefined,
@@ -3722,7 +4110,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       pendingPtsCompileNodeId: undefined,
     })),
   applyConnectionFix: () =>
-    set((state) => {
+    recordGraphEdit(set, (state) => {
       const fix = state.connectionFix;
       if (!fix || fix.type !== "insert_market") {
         return state;
@@ -3892,9 +4280,9 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       };
     }),
   addNodeFromTemplate: (templateId, position) =>
-    set((state) => {
+    recordGraphEdit(set, (state) => {
       const template = processLibrary.find((item) => item.id === templateId);
-      if (!template) {
+      if (!template || (template.nodeKind === "pts_module" && state.activeCanvasKind !== "root")) {
         return state;
       }
 
@@ -3911,11 +4299,14 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       };
     }),
   updateNode: (nodeId, updater) =>
-    set((state) => {
+    recordGraphEdit(set, (state) => {
       const active = state.canvases[state.activeCanvasId];
       const currentNode = active.nodes.find((node) => node.id === nodeId);
       debugFlowTypesForNode("updateNode:before", currentNode);
-      const nextNodesInitial = active.nodes.map((node) => (node.id === nodeId ? sanitizeMarketNode(updater(node)) : node));
+      const nextNodesInitial = active.nodes.map((node) => {
+        if (node.id !== nodeId) return node;
+        return sanitizeMarketNode(updater(node));
+      });
       let nextNodes = nextNodesInitial;
       let nextEdges = active.edges;
       let pairAutoPromotedInputAsProduct = false;
@@ -4117,7 +4508,6 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
 
       // Enforce relation constraints after inventory edit to avoid lingering stale invalid edges.
       const occupiedInputHandles = new Set<string>();
-      const incomingSourceByTargetFlow = new Map<string, Set<string>>();
       const outgoingTargetBySourceFlow = new Map<string, Set<string>>();
       nextEdges = nextEdges.filter((edge) => {
         const source = nodeByIdAfterUpdate.get(edge.source);
@@ -4144,17 +4534,13 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
           return true;
         }
 
-        const targetFlowKey = `${edge.target}::${flowUuid}`;
-        const sourceFlowKey = `${edge.source}::${flowUuid}`;
-        const existingIncoming = incomingSourceByTargetFlow.get(targetFlowKey) ?? new Set<string>();
+        const sourceFlowKey = isWasteTreatmentOutputPort(sourcePort)
+          ? `${edge.source}::waste-output::${sourcePort.id}`
+          : `${edge.source}::${flowUuid}`;
         const existingOutgoing = outgoingTargetBySourceFlow.get(sourceFlowKey) ?? new Set<string>();
         const relationHint = getRelationViolationHint({
           sourcePort,
           targetPort,
-          targetNode: target,
-          existingIncomingFromOtherSources: existingIncoming.has(edge.source)
-            ? existingIncoming.size - 1
-            : existingIncoming.size,
           existingOutgoingToOtherTargets: existingOutgoing.has(edge.target)
             ? existingOutgoing.size - 1
             : existingOutgoing.size,
@@ -4167,8 +4553,6 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
         if (enforceSingleInboundForNonProduct) {
           occupiedInputHandles.add(inputHandleKey);
         }
-        existingIncoming.add(edge.source);
-        incomingSourceByTargetFlow.set(targetFlowKey, existingIncoming);
         existingOutgoing.add(edge.target);
         outgoingTargetBySourceFlow.set(sourceFlowKey, existingOutgoing);
         return true;
@@ -4253,7 +4637,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       return nextState;
     }),
   setNodeMode: (nodeId, mode) =>
-    set((state) => {
+    recordGraphEdit(set, (state) => {
       const active = state.canvases[state.activeCanvasId];
       const nodeIds = new Set(active.nodes.map((n) => n.id));
 
@@ -4340,7 +4724,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       return setActiveCanvas(state, nextCanvases, state.activeCanvasId, true);
     }),
   setMarketAllowMixedFlows: (nodeId, allow) =>
-    set((state) => {
+    recordGraphEdit(set, (state) => {
       const active = state.canvases[state.activeCanvasId];
       const nextCanvas: CanvasGraph = {
         ...active,
@@ -4364,7 +4748,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       return setActiveCanvas(state, nextCanvases, state.activeCanvasId, true);
     }),
   replaceMarketOutputFlow: (nodeId, flow) =>
-    set((state) => {
+    recordGraphEdit(set, (state) => {
       const active = state.canvases[state.activeCanvasId];
       const nextEdges = active.edges.filter((edge) => edge.source !== nodeId && edge.target !== nodeId);
       const nextCanvas: CanvasGraph = {
@@ -4409,7 +4793,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       return setActiveCanvas(state, nextCanvases, state.activeCanvasId, true);
     }),
   updateEdgeData: (edgeId, data) =>
-    set((state) =>
+    recordGraphEdit(set, (state) =>
       updateActiveCanvas(state, (canvas) => {
         const nextEdges = canvas.edges.map((edge) =>
           edge.id === edgeId
@@ -4470,7 +4854,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       }),
     ),
   removeEdge: (edgeId) =>
-    set((state) =>
+    recordGraphEdit(set, (state) =>
       updateActiveCanvas(state, (canvas) => {
         const repaired = repairCanvasEdgeHandles({
           ...canvas,
@@ -4480,7 +4864,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       }),
     ),
   removeNode: (nodeId) =>
-    set((state) =>
+    recordGraphEdit(set, (state) =>
       updateActiveCanvas(state, (canvas) => {
         const repaired = repairCanvasEdgeHandles({
           ...canvas,
@@ -4491,10 +4875,10 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       }),
     ),
   cloneNodeAt: (nodeId, position) =>
-    set((state) =>
+    recordGraphEdit(set, (state) =>
       updateActiveCanvas(state, (canvas) => {
         const source = canvas.nodes.find((n) => n.id === nodeId);
-        if (!source) {
+        if (!source || (source.data.nodeKind === "pts_module" && state.activeCanvasKind !== "root")) {
           return canvas;
         }
         const identityPatch = buildClonedProcessIdentity(source);
@@ -4516,7 +4900,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       }),
     ),
   upsertOutputLink: (sourceNodeId, outputPortId, targetNodeId, targetInputPortId) =>
-    set((state) => {
+    recordGraphEdit(set, (state) => {
       let queuedEdge: Edge<LcaEdgeData> | undefined;
       let shouldOpenBalanceEditor = false;
       let didAutoCreateTargetInput = false;
@@ -4709,36 +5093,47 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
         flowBalanceDialog: { open: false },
       };
     }),
-  createAndLinkOutputTarget: (sourceNodeId, outputPortId, targetKind) =>
-    set((state) => {
+  createAndLinkOutputTarget: (sourceNodeId, outputPortId, targetKind, position) =>
+    recordGraphEdit(set, (state) => {
+      if (targetKind === "pts_module" && state.activeCanvasKind !== "root") return state;
+      const active = state.canvases[state.activeCanvasId];
+      const sourceNode = active.nodes.find((node) => node.id === sourceNodeId);
+      const draggedPort = sourceNode?.data.outputs.find((port) => port.id === outputPortId);
+      if (!sourceNode || !draggedPort) return state;
+      const wasteTreatment = Boolean(position && targetKind === "unit_process" &&
+        isWasteTreatmentOutputPort(draggedPort) && draggedPort.amount >= 0);
+      if (position && (sourceNode.hidden || sourceNode.data.importMode === "locked" ||
+          (!isProductIntermediate(draggedPort) && !wasteTreatment) ||
+          !isUuidLike(draggedPort.flowUuid) || !Number.isFinite(draggedPort.amount))) {
+        return state;
+      }
+      const usesOutput = (edge: Edge<LcaEdgeData>) => edge.source === sourceNodeId &&
+        parseHandlePortId(edge.sourceHandle, "out:") === outputPortId;
+      const splitWaste = wasteTreatment && (
+        active.edges.some(usesOutput) || state.pendingEdges.some((item) => item.canvasId === active.id && usesOutput(item.edge))
+      );
+      const outputPort = splitWaste ? buildWasteSplitOutputPort(sourceNode, draggedPort) : draggedPort;
+
       let queuedEdge: Edge<LcaEdgeData> | undefined;
       const nextPartial = updateActiveCanvas(state, (canvas) => {
-        const sourceNode = canvas.nodes.find((n) => n.id === sourceNodeId);
-        if (!sourceNode) {
-          return canvas;
-        }
-        const outputPort = sourceNode.data.outputs.find((p) => p.id === outputPortId);
-        if (!outputPort) {
-          return canvas;
-        }
-
-        const targetCreateKind =
-          targetKind === "unit_process"
-            ? "unit_process"
-            : targetKind === "market_process"
-              ? "market_process"
-              : targetKind === "pts_module"
-                ? "pts_module"
-                : "lci_dataset";
-        const node = buildBlankNode(targetCreateKind, {
+        const nodePosition = position ?? {
           x: sourceNode.position.x + 340,
           y: sourceNode.position.y + Math.floor(Math.random() * 80) - 40,
-        }, state.uiLanguage);
+        };
+        const node = targetKind === "unit_process"
+          ? buildManualProcessNode(canvas, nodePosition, state.uiLanguage)
+          : buildBlankNode(targetKind, nodePosition, state.uiLanguage);
         let nextNode = node;
         let targetHandle = getTargetHandle(nextNode, outputPort, canvas.edges);
         if (!targetHandle) {
           const autoPort: FlowPort = {
             ...buildAutoInputPort(outputPort),
+            metadata: splitWaste
+              ? { ...inheritedFlowMetadata(outputPort), amount_missing: true }
+              : inheritedFlowMetadata(outputPort),
+            sourceSystem: outputPort.sourceSystem,
+            amount: position ? outputPort.amount : 0,
+            ...(wasteTreatment ? { isProduct: true } : {}),
           };
           const nextAutoPort = isMarketProcessNode(nextNode)
             ? withMarketInputSourceIdentity(autoPort, {
@@ -4819,13 +5214,22 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
 
         const nextCanvas = {
           ...canvas,
-          nodes: [...canvas.nodes, nextNode],
+          nodes: [
+            ...(splitWaste ? canvas.nodes.map((item) => item.id === sourceNodeId
+              ? { ...item, data: { ...item.data, outputs: [...item.data.outputs, outputPort] } }
+              : item) : canvas.nodes),
+            nextNode,
+          ],
         };
         queuedEdge = edge;
         return repairCanvasEdgeHandles(nextCanvas);
       });
       return {
         ...nextPartial,
+        ...(position && queuedEdge ? {
+          selection: { nodeIds: [queuedEdge.target], edgeIds: [], nodeId: queuedEdge.target },
+          connectionHint: undefined,
+        } : {}),
         pendingEdges: queuedEdge
           ? enqueuePendingEdge(nextPartial.pendingEdges ?? state.pendingEdges, {
               canvasId: state.activeCanvasId,
@@ -4835,17 +5239,130 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
           : nextPartial.pendingEdges,
       };
     }),
-  addBlankUnitProcess: () =>
-    set((state) => {
+  createAndLinkInputSource: (targetNodeId, inputPortId, position) =>
+    recordGraphEdit(set, (state) => {
       const active = state.canvases[state.activeCanvasId];
-      const baseNode = buildBlankNode("unit_process", getAutoNodePosition(active), state.uiLanguage);
-      const node = {
-        ...baseNode,
+      const targetNode = active.nodes.find((node) => node.id === targetNodeId);
+      const input = targetNode?.data.inputs.find((port) => port.id === inputPortId);
+      if (!targetNode || targetNode.hidden || targetNode.data.importMode === "locked" || !input ||
+        !isIntermediatePort(input) || !isUuidLike(input.flowUuid) || !Number.isFinite(input.amount)) {
+        return state;
+      }
+
+      const occupiesInput = (edge: Edge<LcaEdgeData>) => edge.target === targetNodeId &&
+        parseHandlePortId(edge.targetHandle, "in:") === inputPortId;
+      const alreadyLinked = active.edges.some(occupiesInput) || state.pendingEdges.some(
+        (item) => item.canvasId === active.id && occupiesInput(item.edge),
+      );
+      if (alreadyLinked) {
+        return { connectionHint: RULE_HINTS.nonProductOneToOneOnly };
+      }
+
+      const sourceNode = buildManualProcessNode(active, position, state.uiLanguage);
+      const output: FlowPort = {
+        ...buildAutoOutputPortFromInput(input),
+        name: input.name,
+        metadata: inheritedFlowMetadata(input),
+        sourceSystem: input.sourceSystem,
+        amount: input.amount,
+        isProduct: !isProductPort(input),
+      };
+      sourceNode.data.outputs = [output];
+      if (output.isProduct) {
+        sourceNode.data.referenceProduct = output.name;
+        sourceNode.data.referenceProductFlowUuid = output.flowUuid;
+        sourceNode.data.referenceProductDirection = "output";
+      }
+      const issue = getConnectionRuleHint({ sourceNode, sourcePort: output, targetNode, targetPort: input, edges: active.edges });
+      if (issue) return { connectionHint: issue };
+      const edge: Edge<LcaEdgeData> = {
+        id: `edge_${uid()}`,
+        source: sourceNode.id,
+        target: targetNodeId,
+        sourceHandle: `out:${output.id}`,
+        targetHandle: `in:${inputPortId}`,
+        type: "lcaExchange",
         data: {
-          ...baseNode.data,
-          name: buildUniqueNodeName(active.nodes, baseNode.data.name, state.uiLanguage),
+          flowUuid: output.flowUuid,
+          flowName: output.name,
+          quantityMode: resolveQuantityMode(sourceNode, targetNode),
+          amount: input.amount,
+          providerAmount: output.amount,
+          consumerAmount: input.amount,
+          unit: input.unit,
+          providerUnit: output.unit,
+          consumerUnit: input.unit,
+          type: input.type,
+          allocation: "physical",
         },
       };
+      return {
+        ...updateActiveCanvas(state, (canvas) => ({ ...canvas, nodes: [...canvas.nodes, sourceNode] })),
+        pendingEdges: enqueuePendingEdge(state.pendingEdges, { canvasId: active.id, edge, openBalanceEditor: false }),
+        selection: { nodeIds: [sourceNode.id], edgeIds: [], nodeId: sourceNode.id },
+        connectionHint: undefined,
+      };
+    }),
+  addCanvasFlow: (port, position, target) => {
+    let targetNodeId: string | null = null;
+    recordGraphEdit(set, (state) => {
+      const flow = normalizeIntermediateFlowLinkPort(port);
+      const flowType = String(flow.metadata?.flow_type ?? "").trim().toLowerCase();
+      if (!isIntermediatePort(flow) || flowType === "elementary" || flowType === "elementary_flow" || !isUuidLike(flow.flowUuid)) {
+        return state;
+      }
+
+      const active = state.canvases[state.activeCanvasId];
+      const node = target
+        ? active.nodes.find((item) => item.id === target.nodeId)
+        : buildManualProcessNode(active, position, state.uiLanguage);
+      if (!node || node.hidden || node.data.nodeKind !== "unit_process" || node.data.importMode === "locked") {
+        return state;
+      }
+
+      const direction = target?.direction ?? "input";
+      const waste = isWasteFlowPort(flow);
+      const basePort = direction === "output" ? buildAutoOutputPortFromInput(flow) : buildAutoInputPort(flow);
+      const addedPort: FlowPort = {
+        ...basePort,
+        name: flow.name,
+        metadata: flow.metadata,
+        sourceSystem: flow.sourceSystem,
+        amount: direction === "output" ? 1 : 0,
+        isProduct: direction === "output" ? !waste : waste,
+      };
+      const setOutputReference = direction === "output" && addedPort.isProduct &&
+        !node.data.referenceProductFlowUuid && !node.data.referenceProduct;
+      const updated = {
+        ...node,
+        data: {
+          ...node.data,
+          ...(direction === "output"
+            ? { outputs: [...node.data.outputs, addedPort] }
+            : { inputs: [...node.data.inputs, addedPort] }),
+          ...(setOutputReference ? {
+            referenceProduct: addedPort.name,
+            referenceProductFlowUuid: addedPort.flowUuid,
+            referenceProductDirection: "output" as const,
+          } : {}),
+        },
+      };
+      targetNodeId = updated.id;
+      return {
+        ...updateActiveCanvas(state, (canvas) => ({
+          ...canvas,
+          nodes: target ? canvas.nodes.map((item) => item.id === updated.id ? updated : item) : [...canvas.nodes, updated],
+        })),
+        selection: { nodeIds: [updated.id], edgeIds: [], nodeId: updated.id },
+        connectionHint: undefined,
+      };
+    });
+    return targetNodeId;
+  },
+  addBlankUnitProcess: () =>
+    recordGraphEdit(set, (state) => {
+      const active = state.canvases[state.activeCanvasId];
+      const node = buildManualProcessNode(active, getAutoNodePosition(active), state.uiLanguage);
       return {
         ...updateActiveCanvas(state, (canvas) => ({
           ...canvas,
@@ -4855,7 +5372,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       };
     }),
   addBlankMarketProcess: () =>
-    set((state) => {
+    recordGraphEdit(set, (state) => {
       const active = state.canvases[state.activeCanvasId];
       const baseNode = buildBlankNode("market_process", getAutoNodePosition(active), state.uiLanguage);
       const node = {
@@ -4874,7 +5391,8 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       };
     }),
   addBlankPts: () =>
-    set((state) => {
+    recordGraphEdit(set, (state) => {
+      if (state.activeCanvasKind !== "root") return state;
       const active = state.canvases[state.activeCanvasId];
       const baseNode = buildBlankNode("pts_module", getAutoNodePosition(active), state.uiLanguage);
       const node = {
@@ -4918,7 +5436,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       };
     }),
   addBlankLciDataset: () =>
-    set((state) => {
+    recordGraphEdit(set, (state) => {
       const active = state.canvases[state.activeCanvasId];
       const baseNode = buildBlankNode("lci_dataset", getAutoNodePosition(active), state.uiLanguage);
       const node = {
@@ -4937,16 +5455,13 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       };
     }),
   addBlankNodeAt: (kind, position) =>
-    set((state) => {
+    recordGraphEdit(set, (state) => {
+      if (kind === "pts_module" && state.activeCanvasKind !== "root") return state;
       const active = state.canvases[state.activeCanvasId];
-      const baseNode = buildBlankNode(kind, position, state.uiLanguage);
-      const node = {
-        ...baseNode,
-        data: {
-          ...baseNode.data,
-          name: buildUniqueNodeName(active.nodes, baseNode.data.name, state.uiLanguage),
-        },
-      };
+      const node = kind === "unit_process"
+        ? buildManualProcessNode(active, position, state.uiLanguage)
+        : buildBlankNode(kind, position, state.uiLanguage);
+      if (kind !== "unit_process") node.data.name = buildUniqueNodeName(active.nodes, node.data.name, state.uiLanguage);
       const ptsCanvasId = kind === "pts_module" ? `canvas_${uid()}` : undefined;
       const nextNode =
         kind === "pts_module" && ptsCanvasId
@@ -5005,7 +5520,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
     })),
   addImportedUnitProcesses: (rows, position) => {
     const createdIds: string[] = [];
-    set((state) => {
+    recordGraphEdit(set, (state) => {
       if (rows.length === 0) {
         return state;
       }
@@ -5018,10 +5533,16 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
             ? { x: base.x + (idx % 3) * 40, y: base.y + Math.floor(idx / 3) * 26 }
             : { x: base.x, y: base.y };
         const importedNode = buildImportedUnitProcessNode(row, nextPos);
+        // Multiple instances may share a catalog source but must occupy distinct matrix columns.
+        const duplicate = nodesUsedForNaming.some(node => node.data.processUuid === row.processUuid);
         const node: Node<LcaNodeData> = {
           ...importedNode,
           data: {
             ...importedNode.data,
+            ...(duplicate ? {
+              processUuid: uid(),
+              sourceProcessUuid: row.sourceProcessUuid || row.processUuid,
+            } : {}),
             name: buildUniqueNodeName(nodesUsedForNaming, importedNode.data.name, state.uiLanguage),
           },
         };
@@ -5045,7 +5566,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
   },
   addPublishedPtsShell: (input) => {
     let createdNodeId: string | null = null;
-    set((state) => {
+    recordGraphEdit(set, (state) => {
       if (state.activeCanvasId !== ROOT_CANVAS_ID || state.activeCanvasKind !== "root") {
         return state;
       }
@@ -5137,7 +5658,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
   },
   connectIntermediateProvider: (consumerNodeId, consumerPortId, provider) => {
     let createdNodeId: string | undefined;
-    set((state) => {
+    recordGraphEdit(set, (state) => {
       const active = state.canvases[state.activeCanvasId];
       const consumerNode = active.nodes.find((item) => item.id === consumerNodeId);
       const consumerPort = consumerNode?.data.inputs.find((item) => item.id === consumerPortId);
@@ -5231,7 +5752,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
     return createdNodeId;
   },
   disconnectIntermediateProvider: (consumerNodeId, consumerPortId) =>
-    set((state) =>
+    recordGraphEdit(set, (state) =>
       updateActiveCanvas(state, (canvas) => {
         const targetHandle = `in:${consumerPortId}`;
         const detachedProviderIds = new Set(
@@ -5256,7 +5777,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       }),
     ),
   autoConnectByUuid: (options) =>
-    set((state) => {
+    recordGraphEdit(set, (state) => {
       const silentNoCandidate = Boolean(options?.silentNoCandidate);
       const silentSuccess = Boolean(options?.silentSuccess);
       const active = state.canvases[state.activeCanvasId];
@@ -5719,7 +6240,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       };
     }),
   packageSelectionAsPts: () =>
-    set((state) => {
+    recordGraphEdit(set, (state) => {
       if (state.activeCanvasKind === "pts_internal") {
         return { connectionHint: "Packing is only allowed on the root product-system canvas." };
       }
@@ -6004,7 +6525,7 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       };
     }),
   unpackPtsNode: (nodeId) =>
-    set((state) => {
+    recordGraphEdit(set, (state) => {
       const active = state.canvases[state.activeCanvasId];
       const targetPtsNodeId = nodeId ?? state.selection.nodeId;
       if (!targetPtsNodeId) {
@@ -6428,8 +6949,8 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
           nodeKind: node.node_kind,
           referenceProductFlowUuid: node.reference_product_flow_uuid,
           referenceProductDirection: node.reference_product_direction,
-          inputs: (node.inputs ?? []).map(normalizeIntermediateFlowLinkPort),
-          outputs: (node.outputs ?? []).map(normalizeIntermediateFlowLinkPort),
+          inputs: portsForDirection(node, "input").map(normalizeIntermediateFlowLinkPort),
+          outputs: portsForDirection(node, "output").map(normalizeIntermediateFlowLinkPort),
         });
         const patchFlowNameEn = (ports: FlowPort[]) =>
           ports.map((port) => {
@@ -6635,8 +7156,8 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
               referenceYear: node.reference_year,
               timeRepresentativeness: node.time_representativeness,
               technologyDescription: node.technology_description,
-              inputs: (node.inputs ?? []).map(normalizeIntermediateFlowLinkPort),
-              outputs: (node.outputs ?? []).map(normalizeIntermediateFlowLinkPort),
+              inputs: portsForDirection(node, "input").map(normalizeIntermediateFlowLinkPort),
+              outputs: portsForDirection(node, "output").map(normalizeIntermediateFlowLinkPort),
             },
           } satisfies Node<LcaNodeData>,
         ]),
@@ -6851,8 +7372,8 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
           nodeKind: node.node_kind,
           referenceProductFlowUuid: node.reference_product_flow_uuid,
           referenceProductDirection: node.reference_product_direction,
-          inputs: (node.inputs ?? []).map(normalizeIntermediateFlowLinkPort),
-          outputs: (node.outputs ?? []).map(normalizeIntermediateFlowLinkPort),
+          inputs: portsForDirection(node, "input").map(normalizeIntermediateFlowLinkPort),
+          outputs: portsForDirection(node, "output").map(normalizeIntermediateFlowLinkPort),
         });
         return sanitizeMarketNode({
           id: node.id,
@@ -7053,7 +7574,11 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       const endApplyStateSpan = startImportGraphPerfSpan("project-load:import-root:apply-state");
       const nextState = {
         ...setActiveCanvas(state, nextCanvases, ROOT_CANVAS_ID, false),
-        functionalUnit: graph.functionalUnit || state.functionalUnit,
+        editHistory: emptyEditHistory(),
+        dragGroup: undefined,
+        isNodeDragging: false,
+        pendingEdges: [],
+        functionalUnit: graph.functionalUnit ?? "",
         sourceMetadata: { ...(graph.metadata ?? {}) },
         viewport: isValidViewport(viewportRaw) ? viewportRaw : state.viewport,
         inspectorOpen: false,
@@ -7067,18 +7592,18 @@ export const useLcaGraphStore = create<LcaGraphState>((set, get) => ({
       endImportGraphSpan();
       return nextState;
     }),
-  getBalancedWarnings: () => {
+  getBalancedWarnings: (unitFactors) => {
     const state = get();
     const root = state.canvases[ROOT_CANVAS_ID];
-    return collectBalancedWarningsForCanvas(root);
+    return collectBalancedWarningsForCanvas(root, unitFactors);
   },
-  getBalancedWarningsForCanvas: (canvasId) => {
+  getBalancedWarningsForCanvas: (canvasId, unitFactors) => {
     const state = get();
     const canvas = state.canvases[canvasId];
     if (!canvas) {
       return [];
     }
-    return collectBalancedWarningsForCanvas(canvas);
+    return collectBalancedWarningsForCanvas(canvas, unitFactors);
   },
   getMarketWarnings: () => {
     const state = get();

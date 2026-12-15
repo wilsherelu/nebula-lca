@@ -5,6 +5,7 @@ from __future__ import annotations
 from array import array
 from dataclasses import dataclass
 import hashlib
+import math
 import zlib
 
 
@@ -47,6 +48,17 @@ def _unpack_float64(raw: bytes) -> list[float]:
         raise RuntimeError("array('d') is not 64-bit on this Python runtime")
     arr.frombytes(raw)
     return list(arr)
+
+
+def sum_lci_exchanges(flow_key_ids: list[int], amounts: list[float]) -> dict[int, float]:
+    """Combine identical inventory keys without discarding signed contributions."""
+    totals = dict(zip(flow_key_ids, amounts, strict=True))
+    if len(totals) == len(flow_key_ids):
+        return totals
+    groups: dict[int, list[float]] = {}
+    for key, amount in zip(flow_key_ids, amounts):
+        groups.setdefault(key, []).append(amount)
+    return {key: math.fsum(values) for key, values in groups.items()}
 
 
 def pack_lci_vector(

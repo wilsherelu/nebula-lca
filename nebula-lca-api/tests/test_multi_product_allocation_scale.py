@@ -401,6 +401,10 @@ def test_allocation_weight_survives_flow_default_unit_standardization():
                 is_custom=False,
             )
         )
+        db.merge(FlowRecord(
+            flow_uuid="flow-co2", flow_name="CO2", flow_type="Elementary flow",
+            default_unit="kg", unit_group="Units of mass", compartment="air", source="test",
+        ))
         db.commit()
 
         graph = HybridGraph.model_validate({

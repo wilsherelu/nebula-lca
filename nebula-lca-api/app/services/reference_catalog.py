@@ -38,6 +38,8 @@ from ..schemas import (
     ImportedProcessPortItem,
     ProcessImportReportResponse,
     ProcessImportWarning,
+    is_elementary_flow_semantic,
+    is_waste_flow_semantic,
 )
 from . import catalog_cache as _cc
 
@@ -314,7 +316,12 @@ def _mark_reference_product_exchange(
         for ex in exchanges:
             if _to_stripped(ex.get("exchange_internal_id")) != reference_flow_internal_id:
                 continue
-            if not _is_output_direction(ex.get("direction")):
+            if is_elementary_flow_semantic(ex.get("flow_type")):
+                warnings.append("reference_flow_internal_id matched elementary flow; product not set")
+                return None, warnings
+            if not _is_output_direction(ex.get("direction")) and not (
+                _to_stripped(ex.get("direction")).lower() == "input" and is_waste_flow_semantic(ex.get("flow_type"))
+            ):
                 warnings.append("reference_flow_internal_id matched non-output exchange; product not set")
                 return None, warnings
             matched_output = ex
@@ -425,6 +432,16 @@ def _materialize_process_exchanges_for_graph(
     return graph_exchanges, reference_flow_uuid, warnings
 
 
+def elementary_source_ids(exchange: dict) -> dict[str, str]:
+    """Retain catalog identifiers, including the valid numeric index zero."""
+    ids = {
+        "source_exchange_id": _safe_str(exchange.get("source_exchange_id")),
+        "data_set_internal_id": (_safe_str(exchange.get("data_set_internal_id"))
+                                 or _safe_str(exchange.get("exchange_internal_id"))),
+    }
+    return {key: value for key, value in ids.items() if value}
+
+
 def _build_imported_process_ports(
     *,
     exchanges: list[dict],
@@ -464,6 +481,7 @@ def _build_imported_process_ports(
 
         direction = "output" if _is_output_direction(ex.get("direction")) else "input"
         item = ImportedProcessPortItem(
+            **(elementary_source_ids(ex) if flow_semantic_to_exchange_type(flow_type) == "biosphere" else {}),
             flow_uuid=flow_uuid,
             flow_name=flow_name,
             flow_name_en=flow_name_en or None,

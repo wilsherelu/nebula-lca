@@ -1,5 +1,8 @@
 ﻿import { useState } from "react";
 import { useLcaGraphStore } from "../../store/lcaGraphStore";
+import { useReactFlow } from "@xyflow/react";
+import { CanvasIcon } from "../GraphCanvas/CanvasIcon";
+import "./NodePalette.css";
 
 const normalizeNodeName = (value: string) => value.trim().toLowerCase();
 
@@ -15,40 +18,12 @@ export function NodePalette() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [nameDraft, setNameDraft] = useState("");
 
-  const lciTip =
-    uiLanguage === "zh"
-      ? "LCI数据集：单产品背景过程数据，通常只暴露一个中间流产品及其基本流清单。"
-      : "LCI dataset: single-product background process with elementary flow inventory.";
-  const ptsTip =
-    uiLanguage === "zh"
-      ? "PTS模块：由多个内部过程封装形成的产品系统模块，可暴露外部端口供主图调用。"
-      : "PTS module: packaged internal process system with external ports for the main graph.";
-
-  const grouped = [
-    {
-      key: "market",
-      label: uiLanguage === "zh" ? "市场过程" : "Market Process",
-      items: nodes.filter((node) => !node.hidden && (node.data.nodeKind === "market_process" || node.data.processUuid.startsWith("market_"))),
-    },
-    {
-      key: "unit",
-      label: uiLanguage === "zh" ? "单元过程" : "Unit Process",
-      items: nodes.filter(
-        (node) =>
-          node.data.nodeKind === "unit_process" &&
-          !node.hidden &&
-          !node.data.processUuid.startsWith("market_"),
-      ),
-    },
-    ...(activeCanvasKind === "root"
-      ? [{ key: "pts_module", label: uiLanguage === "zh" ? "PTS模块" : "PTS Module", items: nodes.filter((node) => !node.hidden && node.data.nodeKind === "pts_module") }]
-      : []),
-    {
-      key: "lci",
-      label: uiLanguage === "zh" ? "LCI数据集" : "LCI Dataset",
-      items: nodes.filter((node) => !node.hidden && node.data.nodeKind === "lci_dataset"),
-    },
-  ];
+  const [query, setQuery] = useState("");
+  const { setCenter, getZoom } = useReactFlow();
+  const zh = uiLanguage === "zh";
+  const visible = nodes.filter(node => !node.hidden);
+  const term = normalizeNodeName(query);
+  const results = visible.filter(({ data }) => normalizeNodeName(data.name).includes(term));
 
   const commitRename = (nodeId: string) => {
     const next = nameDraft.trim();
@@ -82,88 +57,71 @@ export function NodePalette() {
     }
   };
 
+  const title = activeCanvasKind === "pts_internal"
+    ? (zh ? "PTS 内部过程" : "PTS processes")
+    : (zh ? "过程列表" : "Processes");
   return (
-    <aside className="panel panel-left">
-      <div className="panel-title">
-        {activeCanvasKind === "pts_internal"
-          ? uiLanguage === "zh"
-            ? "PTS模块编辑节点"
-            : "PTS Module Nodes"
-          : uiLanguage === "zh"
-            ? "过程列表"
-            : "Process List"}
-      </div>
-      {grouped.map(({ key, label, items }) => (
-        <div key={key} className="palette-group">
-          <div className="palette-group-title" title={key === "lci" ? lciTip : key === "pts_module" ? ptsTip : undefined}>
-            {label}
-          </div>
-          {items.map((item) => (
-            <div
-              key={item.id}
-              className={`palette-item palette-item-static ${selection.nodeIds.includes(item.id) ? "active" : ""}`}
-              role="button"
-              tabIndex={0}
-              onClick={() => openItem(item)}
-              onKeyDown={(event) => {
-                if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
-                  event.preventDefault();
-                  openItem(item);
-                }
-              }}
-            >
-              <div className="palette-item-name">
-                {editingId === item.id ? (
-                  <input
-                    autoFocus
-                    className="palette-name-input"
-                    value={nameDraft}
-                    onChange={(event) => setNameDraft(event.target.value)}
-                    onBlur={() => commitRename(item.id)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") {
-                        commitRename(item.id);
-                      }
-                      if (event.key === "Escape") {
-                        setEditingId(null);
-                      }
-                    }}
-                  />
-                ) : (
-                  <>
-                    <span
-                      className="palette-item-name-text"
-                      title={`${item.data.name}${item.data.importMode === "locked" ? " [只读]" : ""}`}
-                    >
-                      {item.data.name}
-                      {item.data.importMode === "locked" ? " [只读]" : ""}
-                    </span>
-                    <button
-                      type="button"
-                      className="link-btn"
-                      disabled={item.data.importMode === "locked"}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        setEditingId(item.id);
-                        setNameDraft(item.data.name);
-                      }}
-                    >
-                      {uiLanguage === "zh" ? "改名" : "Rename"}
-                    </button>
-                  </>
-                )}
-              </div>
-            </div>
-          ))}
-          {items.length === 0 && <div className="table-empty">{uiLanguage === "zh" ? "暂无" : "None"}</div>}
-        </div>
-      ))}
-      <div className="palette-legend">
-        <div>{uiLanguage === "zh" ? "提示" : "Tips"}</div>
-        <div>{uiLanguage === "zh" ? "单击过程名称可直接改名。" : "Click process name to rename."}</div>
-        <div>{uiLanguage === "zh" ? "双击过程卡片打开清单分析。" : "Double click process card to open inspector."}</div>
-        <div>{uiLanguage === "zh" ? "新建节点请使用画布底部抽屉。" : "Create nodes from the bottom drawer."}</div>
-      </div>
+    <aside className="panel panel-left process-palette" aria-label={title}>
+      <header><strong>{title}</strong><span>{visible.length}</span></header>
+      <label className="process-search">
+        <CanvasIcon name="search" />
+        <input type="search" aria-label={zh ? "搜索过程" : "Search processes"}
+          placeholder={zh ? "搜索过程" : "Search processes"}
+          value={query} onChange={event => setQuery(event.target.value)} />
+      </label>
+      {!results.length && <p className="process-empty" role="status">
+        {term ? (zh ? "没有匹配的过程" : "No matching processes")
+          : (zh ? "点击画布上的 + 新建过程" : "Use + on the canvas to create a process")}
+      </p>}
+      <ul className="process-list">
+        {results.map(item => {
+          const { data, id } = item;
+          const locked = data.importMode === "locked";
+          const pts = data.nodeKind === "pts_module";
+          const hasProduct = [...data.inputs, ...data.outputs].some(port => port.isProduct && port.type !== "biosphere");
+          return (
+            <li key={id} className={selection.nodeIds.includes(id) ? "is-current" : ""}>
+              {editingId === id ? (
+                <input autoFocus className="process-rename" value={nameDraft}
+                  aria-label={zh ? "过程名称" : "Process name"}
+                  onChange={event => setNameDraft(event.target.value)}
+                  onBlur={() => commitRename(id)}
+                  onKeyDown={event => {
+                    if (event.nativeEvent.isComposing) return;
+                    if (event.key === "Enter") commitRename(id);
+                    if (event.key === "Escape") setEditingId(null);
+                  }} />
+              ) : (
+                <>
+                  <button type="button" className="process-name" title={data.name} onClick={() => openItem(item)}>
+                    <span className={hasProduct || pts ? "process-dot" : "process-dot incomplete"} />
+                    <span>{data.name}</span>
+                  </button>
+                  <div className="process-badges">
+                    {pts && <span>PTS</span>}
+                    {locked && <span>{zh ? "只读" : "Locked"}</span>}
+                    {!hasProduct && !pts && <span className="incomplete">{zh ? "未定义产品" : "No product"}</span>}
+                  </div>
+                  <div className="process-actions">
+                    <button type="button" title={zh ? "定位并打开清单" : "Locate and inspect"}
+                      aria-label={(zh ? "定位并打开清单 " : "Locate and inspect ") + data.name}
+                      onClick={() => {
+                        void setCenter(item.position.x + (item.measured?.width ?? 182) / 2,
+                          item.position.y + (item.measured?.height ?? 120) / 2, { zoom: getZoom(), duration: 200 });
+                        openNodeInspector(id);
+                      }}><CanvasIcon name="target" /></button>
+                    {!locked && <button type="button" title={zh ? "改名" : "Rename"}
+                      aria-label={(zh ? "改名 " : "Rename ") + data.name}
+                      onClick={() => { setEditingId(id); setNameDraft(data.name); }}>
+                      <CanvasIcon name="edit" />
+                    </button>}
+                  </div>
+                </>
+              )}
+            </li>
+          );
+        })}
+      </ul>
     </aside>
   );
 }

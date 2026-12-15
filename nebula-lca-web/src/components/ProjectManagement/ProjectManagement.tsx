@@ -69,6 +69,17 @@ export type CreateProjectForm = {
   description: string;
 };
 
+export const projectMetadataPayload = (form: CreateProjectForm) => ({
+  name: form.projectName.trim(),
+  source_policy: form.sourcePolicy,
+  reference_product: form.referenceProduct.trim() || null,
+  functional_unit: form.functionalUnit.trim() || null,
+  system_boundary: form.systemBoundary.trim() || null,
+  time_representativeness: form.timeRepresentativeness.trim() || null,
+  geography: normalizeTidasLocationValue(form.geography) || null,
+  description: form.description.trim() || null,
+});
+
 type ProjectRow = {
   projectId: string;
   projectName: string;
@@ -1681,16 +1692,7 @@ export function ProjectManagement(props: Props) {
       const resp = await fetch(`${API_BASE}/projects/${encodeURIComponent(projectId)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: form.projectName.trim(),
-          source_policy: form.sourcePolicy,
-          reference_product: form.referenceProduct.trim() || null,
-          functional_unit: form.functionalUnit.trim() || null,
-          system_boundary: form.systemBoundary.trim() || null,
-          time_representativeness: form.timeRepresentativeness.trim() || null,
-          geography: normalizeTidasLocationValue(form.geography) || null,
-          description: form.description.trim() || null,
-        }),
+        body: JSON.stringify(projectMetadataPayload(form)),
       });
       if (!resp.ok) {
         const err = (await resp.json().catch(() => ({}))) as { detail?: { message?: string } | string; message?: string };

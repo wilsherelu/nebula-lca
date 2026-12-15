@@ -142,7 +142,23 @@ def test_allocation_lookup_preserves_original_port_id_after_numeric_internal_id(
 
     assert exchange["@dataSetInternalID"] == "1"
     assert exchange["json_tg"]["originalInternalId"] == "p2"
+    assert exchange["allocations"]["allocation"]["@internalReferenceToCoProduct"] == "1"
     assert exchange["allocations"]["allocation"]["@allocatedFraction"] == "75"
+
+
+def test_wire_allocation_preserves_coproduct_exchange_id_and_fraction_precision():
+    for internal_id, factor, percent in [
+        ("0", 2 / 3, "66.66666666666666"), ("1", 1 / 3, "33.33333333333333"), ("2", 1, "100"),
+        ("3", 0.000001, "0.0001"),
+    ]:
+        exchange = _build_tidas_exchange(
+            {"@dataSetInternalID": internal_id, "direction": "output", "amount": 1},
+            {internal_id: factor}, ref_internal_id="1",
+        )
+        assert exchange["allocations"]["allocation"] == {
+            "@internalReferenceToCoProduct": internal_id, "@allocatedFraction": percent,
+        }
+        assert exchange["json_tg_allocation"]["allocationFactor"] == factor
 
 
 def test_same_unit_group_converts_units_before_allocation():

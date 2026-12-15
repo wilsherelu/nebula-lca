@@ -35,9 +35,33 @@ describe("addImportedUnitProcesses", () => {
       "重复过程（2）",
     ]);
   });
+
+  it("keeps one locked source and distinct instance IDs for repeated catalog imports", () => {
+    const store = useLcaGraphStore.getState();
+    const row = { ...importedProcess("catalog-1"), sourceProcessUuid: "catalog-1" };
+    store.addImportedUnitProcesses([row, row]);
+    store.addImportedUnitProcesses([row]);
+    const graph = store.exportGraph();
+    const ids = graph.nodes.map(node => node.process_uuid);
+    expect(ids[0]).toBe("catalog-1");
+    expect(new Set(ids).size).toBe(3);
+    store.importGraph(graph);
+    expect(store.exportGraph().nodes.map(node => node.process_uuid)).toEqual(ids);
+    expect(useLcaGraphStore.getState().nodes.every(node =>
+      node.data.importMode === "locked" && node.data.sourceProcessUuid === "catalog-1"
+    )).toBe(true);
+  });
 });
 
 describe("normalized market graph round-trip", () => {
+  it("clears the prior project functional unit when opening a blank project", () => {
+    const store = useLcaGraphStore.getState();
+    store.importGraph({ functionalUnit: "1 item synthetic product", nodes: [], exchanges: [] });
+    expect(store.exportGraph().functionalUnit).toBe("1 item synthetic product");
+    store.importGraph({ functionalUnit: "", nodes: [], exchanges: [] });
+    expect(store.exportGraph().functionalUnit).toBe("");
+  });
+
   it.each([
     ["normalized", "balanced", "dual"],
     ["balanced", "normalized", "dual"],
@@ -85,7 +109,9 @@ describe("normalized market graph round-trip", () => {
         location: "GLO",
         reference_product: "electricity",
         reference_product_flow_uuid: "electricity-flow",
-        inputs: [],
+        inputs: [
+          { id: "release", flowUuid: "co2-fossil", name: "generated CO2", amount: 1, unit: "kg", type: "biosphere", direction: "input", showOnNode: true, metadata: { generated_by: "carbon_accounting_core" } },
+        ],
         outputs: [
           { id: "electricity-out", flowUuid: "electricity-flow", name: "electricity", amount: 1, unit: "MJ", unitGroup: "Energy", type: "technosphere", direction: "output", isProduct: true, showOnNode: true },
           { id: "co2-out", flowUuid: "co2-fossil", name: "carbon dioxide, fossil", amount: 0.004, unit: "kg", unitGroup: "Mass", type: "biosphere", direction: "output", showOnNode: true },
@@ -97,6 +123,9 @@ describe("normalized market graph round-trip", () => {
 
     const exported = useLcaGraphStore.getState().exportGraph();
     const outputs = exported.nodes[0]?.outputs ?? [];
+    expect(exported.nodes[0]?.inputs).toContainEqual(expect.objectContaining({
+      id: "release", direction: "input", amount: 1, metadata: { generated_by: "carbon_accounting_core" },
+    }));
     expect(outputs.filter((port) => port.type === "biosphere")).toEqual([
       expect.objectContaining({ flowUuid: "co2-fossil", amount: 0.004, unit: "kg" }),
     ]);

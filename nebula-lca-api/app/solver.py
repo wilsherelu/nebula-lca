@@ -1,6 +1,7 @@
 from collections import defaultdict
 
 from .schemas import (
+    FlowPort,
     HybridGraph,
     graph_exchange_type_to_flow_semantic,
     is_elementary_flow_semantic,
@@ -8,6 +9,7 @@ from .schemas import (
     normalize_flow_semantic,
 )
 from .allocation import calculate_product_allocation
+from .services.graph_contract import solver_reference_port
 
 
 def _solver_runtime_flow_type(value: object) -> str:
@@ -29,6 +31,13 @@ def _port_float_attr(port: object, name: str) -> float | None:
     except (TypeError, ValueError):
         return None
     return parsed if parsed > 0 else None
+
+
+def product_allocation_factors(baseline: float, fraction: float) -> tuple[float, float]:
+    """Return the product conversion factor and the corresponding burden scale."""
+    if fraction == 0:
+        return 0.0, 0.0
+    return baseline / fraction, fraction / baseline
 
 
 def to_tiangong_like(
@@ -55,30 +64,32 @@ def to_tiangong_like(
     node_by_id = {node.id: node for node in graph.nodes}
     input_port_amount_by_node_and_port: dict[tuple[str, str], float] = {}
     input_port_flow_uuid_by_node_and_port: dict[tuple[str, str], str] = {}
+    input_port_ids_by_node_and_flow: dict[tuple[str, str], list[str]] = defaultdict(list)
     input_port_is_product_by_node_and_port: dict[tuple[str, str], bool] = {}
-    output_port_is_product_by_node_and_port: dict[tuple[str, str], bool] = {}
+    output_port_by_node_and_port: dict[tuple[str, str], FlowPort] = {}
     exchange_id_by_node_and_port: dict[tuple[str, str], str] = {}
     product_meta_by_node_and_port: dict[tuple[str, str], dict[str, float]] = {}
     for node in graph.nodes:
         for port in node.inputs:
             input_port_amount_by_node_and_port[(node.id, port.id)] = float(port.amount or 0.0)
             input_port_flow_uuid_by_node_and_port[(node.id, port.id)] = str(port.flowUuid or "").strip()
+            input_port_ids_by_node_and_flow[(node.id, str(port.flowUuid or "").strip())].append(port.id)
             input_port_is_product_by_node_and_port[(node.id, port.id)] = bool(port.isProduct)
         for port in node.outputs:
-            output_port_is_product_by_node_and_port[(node.id, port.id)] = bool(port.isProduct)
+            output_port_by_node_and_port[(node.id, port.id)] = port
 
-    edge_input_amount_by_target_and_flow: dict[tuple[str, str], float] = defaultdict(float)
+    edge_input_amount_by_target_port: dict[tuple[str, str], float] = defaultdict(float)
     for edge in graph.exchanges:
         target_handle_or_port = edge.targetHandle or edge.target_port_id
         target_port_id = _port_id_from_handle(target_handle_or_port, "in")
-        target_port_amount = 0.0
-        target_port_flow_uuid = ""
-        if target_port_id:
-            target_port_amount = input_port_amount_by_node_and_port.get((edge.toNode, target_port_id), 0.0)
-            target_port_flow_uuid = input_port_flow_uuid_by_node_and_port.get((edge.toNode, target_port_id), "")
-        flow_uuid_key = str(target_port_flow_uuid or edge.flowUuid or "").strip()
-        if not flow_uuid_key:
-            continue
+        target_key = (edge.toNode, target_port_id)
+        if target_key not in input_port_amount_by_node_and_port:
+            flow_uuid = str(edge.consumer_flow_uuid or edge.flowUuid or "").strip()
+            matching_ports = input_port_ids_by_node_and_flow.get((edge.toNode, flow_uuid), [])
+            if not flow_uuid or len(matching_ports) != 1:
+                continue
+            target_key = (edge.toNode, matching_ports[0])
+        target_port_amount = input_port_amount_by_node_and_port[target_key]
         if edge.quantityMode == "dual":
             # A mapped link carries its supply quantity in the target unit, while
             # the consumer exchange remains in the source port's own unit.
@@ -93,7 +104,7 @@ def to_tiangong_like(
             # Solver contract: single-mode links are defined by consumer-side input amount.
             input_amount = target_port_amount if target_port_amount > 0 else float(edge.amount or edge.consumerAmount or 0.0)
         if input_amount > 0:
-            edge_input_amount_by_target_and_flow[(edge.toNode, flow_uuid_key)] += input_amount
+            edge_input_amount_by_target_port[target_key] += input_amount
 
     for node in graph.nodes:
         allocation_fraction_by_port_id: dict[str, float] = {}
@@ -137,43 +148,12 @@ def to_tiangong_like(
             for port in product_outputs:
                 baseline = baseline_fraction_by_port_id.get(port.id)
                 fraction = allocation_fraction_by_port_id.get(port.id)
-                if baseline is not None and baseline > 0 and fraction is not None:
-                    if fraction > 0:
-                        product_conversion_factor_by_port_id[port.id] = baseline / fraction
-                        product_result_scale_by_port_id[port.id] = fraction / baseline
+                if baseline is not None and baseline > 0 and fraction is not None and fraction >= 0:
+                    conversion, scale = product_allocation_factors(baseline, fraction)
+                    product_conversion_factor_by_port_id[port.id] = conversion
+                    product_result_scale_by_port_id[port.id] = scale
 
-        # Internal reference exchange selection for matrix builder compatibility.
-        # Prefer explicit output product, then normal output, and finally a product-marked
-        # input port so waste-treatment style processes can use waste input as reference.
-        reference_port = (
-            next(
-                (
-                    port
-                    for port in explicit_product_outputs
-                    if not is_elementary_flow_semantic(graph_exchange_type_to_flow_semantic(port.type))
-                ),
-                None,
-            )
-            or next(
-                (
-                    port
-                    for port in node.outputs
-                    if not is_elementary_flow_semantic(graph_exchange_type_to_flow_semantic(port.type))
-                ),
-                None,
-            )
-            or next(
-                (
-                    port
-                    for port in node.inputs
-                    if bool(port.isProduct)
-                    and not is_elementary_flow_semantic(graph_exchange_type_to_flow_semantic(port.type))
-                ),
-                None,
-            )
-            or (node.outputs[0] if node.outputs else None)
-            or (node.inputs[0] if node.inputs else None)
-        )
+        reference_port = solver_reference_port(node, product_outputs)
 
         for port in node.inputs + node.outputs + node.emissions:
             if port.flowUuid not in flows_map:
@@ -198,8 +178,8 @@ def to_tiangong_like(
         for idx, port in enumerate(node_ports):
             exchange_id = f"{node.id}::{port.id or idx}"
             amount = port.amount
-            if port.direction == "input":
-                linked_amount = edge_input_amount_by_target_and_flow.get((node.id, port.flowUuid))
+            if port.direction == "input" and not port.isProduct:
+                linked_amount = edge_input_amount_by_target_port.get((node.id, port.id))
                 if linked_amount is not None and linked_amount > 0:
                     amount = linked_amount
             exchanges.append(
@@ -209,6 +189,8 @@ def to_tiangong_like(
                     "flow_uuid": port.flowUuid,
                     "direction": port.direction,
                     "amount": amount,
+                    "unit": port.unit,
+                    "unit_group": port.unitGroup,
                     "is_reference_product": bool(
                         reference_port is not None
                         and port.id == reference_port.id
@@ -269,6 +251,7 @@ def to_tiangong_like(
         target_port_id = _port_id_from_handle(target_handle_or_port, "in")
         source_handle_or_port = edge.sourceHandle or edge.source_port_id
         source_port_id = _port_id_from_handle(source_handle_or_port, "out")
+        source_port = output_port_by_node_and_port.get((edge.fromNode, source_port_id))
         if target_port_id:
             target_key = (edge.toNode, target_port_id)
             target_port_amount_present = target_key in input_port_amount_by_node_and_port
@@ -286,7 +269,14 @@ def to_tiangong_like(
             and to_node.mode == "normalized"
         )
 
-        if edge.quantityMode == "dual":
+        target_port_is_product = input_port_is_product_by_node_and_port.get((edge.toNode, target_port_id), False)
+        is_waste_treatment = bool(target_port_is_product and source_port is not None and not source_port.isProduct)
+        if is_waste_treatment:
+            amount = (
+                provider_amount if edge.quantityMode == "dual" and edge.providerAmount is not None
+                else amount or float(source_port.amount)
+            )
+        elif edge.quantityMode == "dual":
             # For normalized market nodes, consumer side must use target input-row normalized amount.
             if is_normalized_market:
                 if not target_port_amount_present:
@@ -319,14 +309,7 @@ def to_tiangong_like(
 
         edge_flow_type = normalized_flow_type_by_uuid.get(edge_flow_uuid.lower(), "") if edge_flow_uuid else ""
         is_waste_flow = is_waste_flow_semantic(edge_flow_type)
-        source_port_is_product = bool(
-            source_port_id
-            and output_port_is_product_by_node_and_port.get((edge.fromNode, source_port_id))
-        )
-        target_port_is_product = bool(
-            target_port_id
-            and input_port_is_product_by_node_and_port.get((edge.toNode, target_port_id))
-        )
+        source_port_is_product = bool(source_port is not None and source_port.isProduct)
         provider_process_uuid = _node_process_uuid(graph, edge.fromNode)
         consumer_process_uuid = _node_process_uuid(graph, edge.toNode)
         provider_product_exchange_id = (
@@ -339,10 +322,13 @@ def to_tiangong_like(
             if source_port_id
             else {}
         )
-        if is_waste_flow and not source_port_is_product and not target_port_is_product and edge.quantityMode != "single":
+        provider_product_port_id = source_port_id
+        if is_waste_treatment or (
+            is_waste_flow and not source_port_is_product and not target_port_is_product and edge.quantityMode != "single"
+        ):
             # Waste output means the upstream generator demands downstream treatment.
-            provider_process_uuid = _node_process_uuid(graph, edge.toNode)
-            consumer_process_uuid = _node_process_uuid(graph, edge.fromNode)
+            provider_process_uuid, consumer_process_uuid = consumer_process_uuid, provider_process_uuid
+            provider_product_port_id = target_port_id
             provider_product_exchange_id = (
                 exchange_id_by_node_and_port.get((edge.toNode, target_port_id))
                 if target_port_id
@@ -358,7 +344,7 @@ def to_tiangong_like(
             {
                 "consumer_process_uuid": consumer_process_uuid,
                 "provider_process_uuid": provider_process_uuid,
-                "provider_product_port_id": source_port_id,
+                "provider_product_port_id": provider_product_port_id,
                 "provider_product_exchange_id": provider_product_exchange_id,
                 "provider_allocation_fraction": provider_product_meta.get("allocation_fraction"),
                 "provider_baseline_quantity_fraction": provider_product_meta.get("baseline_quantity_fraction"),
@@ -368,6 +354,7 @@ def to_tiangong_like(
                 "flow_uuid": edge_flow_uuid or edge.flowUuid,
                 "flow_type": _solver_runtime_flow_type(edge_flow_type) if edge_flow_type else None,
                 "is_waste_flow": is_waste_flow,
+                "is_waste_treatment": is_waste_treatment,
                 "quantity_mode": edge.quantityMode,
                 "provider_amount": provider_amount,
                 "consumer_amount": consumer_amount,

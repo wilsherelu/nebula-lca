@@ -2,7 +2,7 @@ import { getApiBase } from "../../apiBase";
 import type { Edge } from "@xyflow/react";
 import { useEffect, useMemo, useState } from "react";
 import type { LcaEdgeData } from "../../model/exchange";
-import { useLcaGraphStore } from "../../store/lcaGraphStore";
+import { isWasteTreatmentOutputPort, parseHandlePortId, useLcaGraphStore } from "../../store/lcaGraphStore";
 
 type UnitDefinition = {
   unit_group: string;
@@ -23,9 +23,8 @@ type Props = {
 const API_BASE = getApiBase();
 
 export function EdgeInspector({ edge, onClose }: Props) {
-  const setFlowBalanceTotal = useLcaGraphStore((state) => state.setFlowBalanceTotal);
-  const setFlowBalanceEdgeAmount = useLcaGraphStore((state) => state.setFlowBalanceEdgeAmount);
-  const setFlowBalanceUnit = useLcaGraphStore((state) => state.setFlowBalanceUnit);
+  const applyFlowBalance = useLcaGraphStore((state) => state.applyFlowBalance);
+  const setWasteTreatmentBalance = useLcaGraphStore((state) => state.setWasteTreatmentBalance);
   const closeInspector = useLcaGraphStore((state) => state.closeInspector);
   const unitAutoScaleEnabled = useLcaGraphStore((state) => state.unitAutoScaleEnabled);
   const uiLanguage = useLcaGraphStore((state) => state.uiLanguage);
@@ -39,11 +38,14 @@ export function EdgeInspector({ edge, onClose }: Props) {
   const handleClose = onClose ?? (() => closeInspector());
 
   const sourceNode = nodes.find((n) => n.id === edge.source);
-  const sourcePortId = edge.sourceHandle ? edge.sourceHandle.slice(edge.sourceHandle.indexOf(":") + 1) : undefined;
+  const sourcePortId = parseHandlePortId(edge.sourceHandle, "out:");
+  const matchingOutputs = sourceNode?.data.outputs.filter((port) => port.flowUuid === data.flowUuid) ?? [];
   const sourcePort =
-    sourceNode?.data.outputs.find((p) => p.id === sourcePortId) ??
-    sourceNode?.data.outputs.find((p) => p.flowUuid === data.flowUuid);
+    matchingOutputs.find((port) => port.id === sourcePortId) ??
+    (matchingOutputs.length === 1 ? matchingOutputs[0] : undefined);
+  const wasteTreatmentRoute = isWasteTreatmentOutputPort(sourcePort);
   const sourceActualTotal = sourcePort?.amount ?? 0;
+  const sourceUnset = sourcePort?.metadata?.amount_missing === true;
   const sourceActualExternalSale = sourcePort?.externalSaleAmount ?? 0;
   const sourceActualUnit = sourcePort?.unit ?? data.unit ?? "kg";
   const sourceMode = sourceNode?.data.nodeKind === "unit_process" ? sourceNode.data.mode : "normalized";
@@ -56,39 +58,69 @@ export function EdgeInspector({ edge, onClose }: Props) {
       if (item.source !== edge.source || item.data?.flowUuid !== data.flowUuid) {
         return false;
       }
+      const sourceHandlePortId = parseHandlePortId(item.sourceHandle, "out:");
+      if (sourceHandlePortId && sourceHandlePortId !== sourcePort.id) {
+        return false;
+      }
+      if (wasteTreatmentRoute && item.id !== edge.id) {
+        return false;
+      }
       const target = nodes.find((n) => n.id === item.target);
       return Boolean(target?.data.inputs.some((p) => p.flowUuid === data.flowUuid));
     });
-  }, [data.flowUuid, edge.source, edges, nodes, sourcePort]);
+  }, [data.flowUuid, edge.id, edge.source, edges, nodes, sourcePort, wasteTreatmentRoute]);
 
   const relationRows = useMemo(
     () =>
       fanoutEdges
-        .map((item) => {
+        .flatMap((item) => {
           const target = nodes.find((n) => n.id === item.target);
+          if (!target) return [];
           const targetMode = target?.data.nodeKind === "unit_process" ? target.data.mode : "normalized";
-          const targetPortId = item.targetHandle ? item.targetHandle.slice(item.targetHandle.indexOf(":") + 1) : undefined;
+          const targetPortId = parseHandlePortId(item.targetHandle, "in:");
+          const matchingInputs = target.data.inputs.filter((port) => port.flowUuid === data.flowUuid);
           const targetPort =
-            target?.data.inputs.find((p) => p.id === targetPortId) ??
-            target?.data.inputs.find((p) => p.flowUuid === data.flowUuid);
-          return {
+            target.data.inputs.find((port) => port.id === targetPortId) ??
+            (matchingInputs.length === 1 ? matchingInputs[0] : undefined);
+          if (!targetPort) return [];
+          return [{
             edgeId: item.id,
-            targetName: target?.data.name ?? item.target,
+            targetId: target.id,
+            targetName: target.data.name,
+            targetPortNumber: target.data.inputs.indexOf(targetPort) + 1,
             targetMode,
-            amount: targetPort?.amount ?? item.data?.amount ?? 0,
-          };
+            dual: item.data?.quantityMode === "dual",
+            amount: targetPort.amount,
+            unset: targetPort.metadata?.amount_missing === true,
+            unit: targetPort.unit || item.data?.consumerUnit || item.data?.unit,
+            unitGroup: targetPort.unitGroup,
+            customBasis: Boolean(targetPort.unitGroupSwitch),
+          }];
         })
-        .sort((a, b) => a.targetName.localeCompare(b.targetName, "zh-CN")),
+        .sort((a, b) => a.targetName.localeCompare(b.targetName, "zh-CN") || a.targetPortNumber - b.targetPortNumber),
     [data.flowUuid, fanoutEdges, nodes],
   );
+  const rowDisplayName = (row: typeof relationRows[number]) =>
+    relationRows.some((other) => other.edgeId !== row.edgeId && other.targetId === row.targetId)
+      ? `${row.targetName} · ${t(`输入 ${row.targetPortNumber}`, `Input ${row.targetPortNumber}`)}`
+      : row.targetName;
 
   const [draftSourceTotal, setDraftSourceTotal] = useState(0);
   const [draftExternalSale, setDraftExternalSale] = useState(0);
   const [draftRows, setDraftRows] = useState<Record<string, number>>({});
-  const [baseSourceTotal, setBaseSourceTotal] = useState(0);
-  const [baseExternalSale, setBaseExternalSale] = useState(0);
-  const [baseRows, setBaseRows] = useState<Record<string, number>>({});
   const [draftUnit, setDraftUnit] = useState(sourceActualUnit);
+  const routeInput = wasteTreatmentRoute ? relationRows[0] : undefined;
+  const [sourceMissing, setSourceMissing] = useState(sourceUnset);
+  const [missingRows, setMissingRows] = useState<ReadonlySet<string>>(() => new Set());
+  const inputMissing = missingRows.size > 0;
+  const [draftInputUnits, setDraftInputUnits] = useState<Record<string, string>>({});
+  // A treatment batch defines its own reference quantity, not the emitted mass.
+  const treatmentBatch = routeInput?.targetMode === "normalized";
+  const separateUnits = treatmentBatch || relationRows.some((row) =>
+    (!wasteTreatmentRoute && row.dual) || (row.unit && row.unit !== sourceActualUnit));
+  const rowUnit = (row: typeof relationRows[number]) =>
+    separateUnits ? draftInputUnits[row.edgeId] || row.unit || sourceActualUnit : draftUnit;
+  const inputUnit = relationRows.length ? rowUnit(relationRows[0]) : draftUnit;
   const [autoBalanceWarning, setAutoBalanceWarning] = useState("");
   const [unitDefinitions, setUnitDefinitions] = useState<UnitDefinition[]>([]);
   const [flowUnitGroupByUuid, setFlowUnitGroupByUuid] = useState<Record<string, string>>({});
@@ -97,7 +129,7 @@ export function EdgeInspector({ edge, onClose }: Props) {
   const relationRowsRevision = useMemo(
     () =>
       relationRows
-        .map((row) => `${row.edgeId}:${row.amount}`)
+        .map((row) => `${row.edgeId}:${row.unset ? "missing" : row.amount}:${row.unit}`)
         .sort()
         .join("|"),
     [relationRows],
@@ -106,14 +138,14 @@ export function EdgeInspector({ edge, onClose }: Props) {
   useEffect(() => {
     const rows = Object.fromEntries(relationRows.map((row) => [row.edgeId, row.amount]));
     setDraftSourceTotal(sourceActualTotal);
+    setSourceMissing(sourceUnset);
+    setMissingRows(new Set(relationRows.filter((row) => row.unset).map((row) => row.edgeId)));
     setDraftExternalSale(sourceActualExternalSale);
     setDraftRows(rows);
-    setBaseSourceTotal(sourceActualTotal);
-    setBaseExternalSale(sourceActualExternalSale);
-    setBaseRows(rows);
     setDraftUnit(sourceActualUnit);
+    setDraftInputUnits({});
     setAutoBalanceWarning("");
-  }, [edge.id, sourceActualTotal, sourceActualExternalSale, sourceActualUnit, relationRowsRevision]);
+  }, [edge.id, sourceActualTotal, sourceActualExternalSale, sourceActualUnit, relationRowsRevision, sourceUnset]);
 
   useEffect(() => {
     let canceled = false;
@@ -197,16 +229,37 @@ export function EdgeInspector({ edge, onClose }: Props) {
     };
   }, [data.flowUuid, flowUnitGroupByUuid, sourcePort?.unitGroup]);
 
-  const draftInputTotal = relationRows.reduce((sum, row) => sum + (draftRows[row.edgeId] ?? row.amount), 0);
+  const unitFactor = (unit: string) => unitDefinitions.find((item) =>
+    item.unit_group === sourceUnitGroup && item.unit_name === unit)?.factor_to_reference;
+  const displayRows = relationRows.map((row) => {
+    const unit = rowUnit(row);
+    const value = draftRows[row.edgeId] ?? row.amount;
+    const from = unitFactor(unit);
+    const to = unitFactor(draftUnit);
+    const groupsDiffer = row.unitGroup && sourceUnitGroupRaw &&
+      row.unitGroup.trim().toLowerCase() !== sourceUnitGroupRaw.trim().toLowerCase();
+    // Never infer a conversion between distinct measurement bases from a unit label.
+    const factor = groupsDiffer || row.customBasis || sourcePort?.unitGroupSwitch ? undefined
+      : unit === draftUnit ? 1
+      : from && to && from > 0 && to > 0 && Number.isFinite(from / to) ? from / to : undefined;
+    return { ...row, value, factor, converted: factor ? value * factor : undefined };
+  });
+  const canSum = displayRows.length > 0 && displayRows.every((row) => Number.isFinite(row.converted));
+  const draftInputTotal = displayRows.reduce((sum, row) => sum + (row.converted ?? 0), 0);
   const internalRequiredTotal = draftSourceTotal - draftExternalSale;
-  const allBalanced = sourceMode === "balanced" && relationRows.every((row) => row.targetMode === "balanced");
+  const allBalanced = canSum && sourceMode === "balanced" && relationRows.every((row) => row.targetMode === "balanced");
   const balanceGap = internalRequiredTotal - draftInputTotal;
-  const balancedOk = allBalanced && Math.abs(balanceGap) < 1e-9;
+  const balancedOk = !sourceMissing && !inputMissing && allBalanced && Math.abs(balanceGap) < 1e-9;
   const canConfirm =
+    Boolean(sourcePort) && relationRows.length > 0 && !sourceMissing && !inputMissing &&
     Number.isFinite(draftSourceTotal) &&
     Number.isFinite(draftExternalSale) &&
     draftExternalSale >= 0 &&
-    relationRows.every((row) => Number.isFinite(draftRows[row.edgeId] ?? row.amount));
+    (!wasteTreatmentRoute || draftSourceTotal >= 0) &&
+    relationRows.every((row) => {
+      const amount = draftRows[row.edgeId] ?? row.amount;
+      return Number.isFinite(amount) && (!wasteTreatmentRoute || amount >= 0);
+    });
   const title = t("线配平", "Flow Balance");
   const unitOptions = useMemo(() => {
     const groupUnits = sourceUnitGroup
@@ -214,12 +267,12 @@ export function EdgeInspector({ edge, onClose }: Props) {
       : [];
     return Array.from(
       new Set(
-        [sourceActualUnit, ...fanoutEdges.map((item) => item.data?.unit ?? ""), ...groupUnits]
+        [sourceActualUnit, ...relationRows.map((row) => row.unit ?? ""), ...groupUnits]
           .map((u) => u.trim())
           .filter((u) => u.length > 0),
       ),
     );
-  }, [fanoutEdges, sourceActualUnit, sourceUnitGroup, unitDefinitions]);
+  }, [relationRows, sourceActualUnit, sourceUnitGroup, unitDefinitions]);
 
   const convertValue = async (value: number, fromUnit: string, toUnit: string): Promise<number> => {
     if (!Number.isFinite(value) || fromUnit === toUnit) {
@@ -246,7 +299,31 @@ export function EdgeInspector({ edge, onClose }: Props) {
     }
   };
 
-  const onChangeDraftUnit = async (nextUnit: string) => {
+  const onChangeDraftUnit = async (nextUnit: string, input?: typeof relationRows[number]) => {
+    if (separateUnits) {
+      const previous = input ? rowUnit(input) : draftUnit;
+      if (previous === nextUnit) return;
+      let scale = 1;
+      if (unitAutoScaleEnabled) {
+        const from = unitFactor(previous);
+        const to = unitFactor(nextUnit);
+        if (!from || !to || from <= 0 || to <= 0 || !Number.isFinite(from / to)) {
+          setAutoBalanceWarning(t("缺少有效的单位换算系数，已保留原单位。", "Missing unit conversion factor. Original unit retained."));
+          return;
+        }
+        scale = from / to;
+      }
+      setAutoBalanceWarning("");
+      if (input) {
+        setDraftRows((rows) => ({ ...rows, [input.edgeId]: (rows[input.edgeId] ?? input.amount) * scale }));
+        setDraftInputUnits((units) => ({ ...units, [input.edgeId]: nextUnit }));
+      } else {
+        setDraftSourceTotal(draftSourceTotal * scale);
+        setDraftExternalSale(draftExternalSale * scale);
+        setDraftUnit(nextUnit);
+      }
+      return;
+    }
     if (nextUnit === draftUnit) {
       return;
     }
@@ -270,116 +347,52 @@ export function EdgeInspector({ edge, onClose }: Props) {
 
   const runAutoBalance = () => {
     setAutoBalanceWarning("");
-    if (relationRows.length === 0) {
-      return;
-    }
-    const EPS = 1e-9;
-    const targetInternalTotal = draftSourceTotal - draftExternalSale;
-    if (allBalanced && Math.abs(targetInternalTotal - draftInputTotal) < EPS) {
-      setAutoBalanceWarning(t("已配平，无需自动配平。", "Already balanced. Auto-balance is not needed."));
-      return;
-    }
-    const rowValues = relationRows.map((row) => ({
-      edgeId: row.edgeId,
-      value: draftRows[row.edgeId] ?? row.amount,
-      base: baseRows[row.edgeId] ?? row.amount,
-    }));
-    const zeroRows = rowValues.filter((row) => Math.abs(row.value) < EPS);
-    const anyNegative = rowValues.some((row) => row.value < -EPS) || draftSourceTotal < -EPS || draftExternalSale < -EPS;
-    if (anyNegative) {
+    if (!canSum || treatmentBatch || sourceMissing) return;
+    const EPS = 1e-6;
+    if (displayRows.some((row) => row.value < -EPS) || draftSourceTotal < -EPS || draftExternalSale < -EPS) {
       setAutoBalanceWarning(t("检测到负值，无法自动配平。请先修正为非负数。", "Negative values detected. Please make all values non-negative before auto-balance."));
       return;
     }
 
-    if (zeroRows.length > 0) {
-      const nonZeroSum = rowValues
-        .filter((row) => Math.abs(row.value) >= EPS)
-        .reduce((sum, row) => sum + row.value, 0);
-      const residual = targetInternalTotal - nonZeroSum;
-      const fill = residual / zeroRows.length;
-      if (fill < -EPS) {
-        setAutoBalanceWarning(
-          t(
-            "补齐0值会产生负值，无法自动配平，请调整输出或非零输入项。",
-            "Filling zero rows would create negative values. Please adjust output or non-zero inputs first.",
-          ),
-        );
-        return;
-      }
-      const nextRows: Record<string, number> = {};
-      rowValues.forEach((row) => {
-        nextRows[row.edgeId] = Math.abs(row.value) < EPS ? fill : row.value;
-      });
-      setDraftRows(nextRows);
-      return;
-    }
-
-    const sourceChanged = Math.abs(draftSourceTotal - baseSourceTotal) > EPS;
-    const externalChanged = Math.abs(draftExternalSale - baseExternalSale) > EPS;
-    const inputChanged = rowValues.some((row) => Math.abs(row.value - row.base) > EPS);
-    const outputSideChanged = sourceChanged || externalChanged;
-    const changedCount = [outputSideChanged, inputChanged].filter(Boolean).length;
-
-    if (changedCount === 0) {
-      return;
-    }
-
-    if (changedCount > 1) {
-      setAutoBalanceWarning(
-        t(
-          "检测到多侧同时改动，无法自动判定唯一配平路径，请手动调整。",
-          "Multiple sides changed at once. Auto-balance cannot determine a unique path; please adjust manually.",
-        ),
-      );
-      return;
-    }
-
-    if (externalChanged && !sourceChanged && !inputChanged) {
-      // 仅改外售：保持输入不变，总量自动调整
-      setDraftSourceTotal(draftInputTotal + draftExternalSale);
-      return;
-    }
-
-    if (inputChanged && !sourceChanged && !externalChanged) {
-      // 仅改输入：保持外售不变，总量自动调整
-      setDraftSourceTotal(draftInputTotal + draftExternalSale);
-      return;
-    }
-
-    if (outputSideChanged && !inputChanged) {
-      // 仅改输出侧：按当前输出总量 - 外售量 推导内部需求，并按基线输入比例缩放输入项
-      const targetInternalTotal = draftSourceTotal - draftExternalSale;
-      if (targetInternalTotal < -EPS) {
-        setAutoBalanceWarning(t("目标内部总量为负，无法自动配平。", "Target internal total is negative. Auto-balance aborted."));
-        return;
-      }
-      const baseInternalTotal = rowValues.reduce((sum, row) => sum + row.base, 0);
-      if (Math.abs(baseInternalTotal) < EPS) {
-        const each = rowValues.length > 0 ? targetInternalTotal / rowValues.length : 0;
-        if (each < -EPS) {
-          setAutoBalanceWarning(t("目标总量导致负值，无法自动配平。", "Target total would create negative values. Auto-balance aborted."));
+    if (wasteTreatmentRoute) {
+      // A balanced waste route has one producer and one treatment input.
+      const row = displayRows[0];
+      if (!row.factor) return;
+      const inputChanged = Math.abs(row.value - row.amount) > EPS;
+      if (!inputMissing && inputChanged && row.value > EPS) {
+        if (Math.abs(draftSourceTotal - sourceActualTotal) > EPS && Math.abs(balanceGap) > EPS) {
+          setAutoBalanceWarning(t("两端均已修改，请手动配平。", "Both sides changed. Balance manually."));
           return;
         }
-        const nextRows: Record<string, number> = {};
-        rowValues.forEach((row) => {
-          nextRows[row.edgeId] = each;
-        });
-        setDraftRows(nextRows);
-        return;
+        setDraftSourceTotal(draftInputTotal + draftExternalSale);
+      } else if (internalRequiredTotal >= -EPS) {
+        setDraftRows({ [row.edgeId]: Math.max(0, internalRequiredTotal) / row.factor });
+        setMissingRows(new Set());
       }
-      const ratio = targetInternalTotal / baseInternalTotal;
-      if (ratio < -EPS) {
-        setAutoBalanceWarning(t("目标总量为负，无法自动配平。", "Target total is negative. Auto-balance aborted."));
-        return;
-      }
-      const nextRows: Record<string, number> = {};
-      rowValues.forEach((row) => {
-        nextRows[row.edgeId] = row.base * ratio;
-      });
-      setDraftRows(nextRows);
       return;
     }
 
+    // Preserve entered demands. Fill a unique gap in its own unit, then
+    // increase supply only when the known demand and external sale require it.
+    const gaps = displayRows.filter((row) => inputMissing
+      ? missingRows.has(row.edgeId)
+      : Math.abs(row.converted ?? 0) < EPS);
+    if (gaps.length > 1) {
+      setAutoBalanceWarning(t("有多个待配平输入，请先填写至多只剩一项。", "Enter all but one of the missing or zero inputs."));
+      return;
+    }
+    const gap = gaps[0];
+    const residual = balanceGap + (gap?.converted ?? 0);
+    if (gap?.factor && residual >= -EPS) {
+      setDraftRows({ ...draftRows, [gap.edgeId]: Math.max(0, residual) / gap.factor });
+      setMissingRows(new Set());
+    } else if (balanceGap < -EPS) {
+      setDraftSourceTotal(draftInputTotal + draftExternalSale);
+    } else if (!gap && draftExternalSale < EPS && balanceGap > EPS) {
+      setDraftExternalSale(draftSourceTotal - draftInputTotal);
+    } else if (Math.abs(balanceGap) < EPS) {
+      setAutoBalanceWarning(t("已配平，无需自动配平。", "Already balanced. Auto-balance is not needed."));
+    }
   };
 
   const commitEditingThen = (fn: () => void) => {
@@ -399,13 +412,27 @@ export function EdgeInspector({ edge, onClose }: Props) {
       if (!canConfirm) {
         return;
       }
-      relationRows.forEach((row) => {
-        const nextValue = draftRows[row.edgeId] ?? row.amount;
-        setFlowBalanceEdgeAmount(row.edgeId, nextValue);
+      if (wasteTreatmentRoute) {
+        const row = relationRows.find((item) => item.edgeId === edge.id);
+        if (!row) return;
+        setWasteTreatmentBalance(edge.id, {
+          sourceAmount: draftSourceTotal,
+          inputAmount: draftRows[edge.id] ?? row.amount,
+          externalSaleAmount: draftExternalSale,
+          unit: draftUnit,
+          inputUnit,
+        });
+        handleClose();
+        return;
+      }
+      const saved = applyFlowBalance(edge.id, {
+        sourceAmount: draftSourceTotal,
+        externalSaleAmount: draftExternalSale,
+        unit: draftUnit,
+        inputs: relationRows.map((row) => ({ edgeId: row.edgeId, amount: draftRows[row.edgeId] ?? row.amount, unit: rowUnit(row) })),
       });
-      setFlowBalanceTotal(edge.source, data.flowUuid, draftSourceTotal, draftExternalSale, true);
-      setFlowBalanceUnit(edge.source, data.flowUuid, draftUnit);
-      handleClose();
+      if (saved) handleClose();
+      else setAutoBalanceWarning(t("配平连线已变化，请重新打开。", "Balance connections changed. Reopen the dialog."));
     });
   };
 
@@ -413,7 +440,11 @@ export function EdgeInspector({ edge, onClose }: Props) {
     <div className="inspector-block edge-balance-layout">
       <h3>{title}</h3>
       <div className={balancedOk ? "mode-hint balanced-ok" : allBalanced ? "mode-hint balanced" : "mode-hint normalized"}>
-        {balancedOk
+        {treatmentBatch
+          ? t("处理批量独立于废物产生量", "The treatment batch is independent of waste output")
+          : !canSum
+          ? t("关联端口缺少单位换算依据", "Unit conversion unavailable for linked ports")
+          : balancedOk
           ? t("已配平", "Balanced")
           : allBalanced
             ? t("输出需满足输入总量", "Outputs must match total inputs")
@@ -421,10 +452,12 @@ export function EdgeInspector({ edge, onClose }: Props) {
       </div>
       {autoBalanceWarning && <div className="mode-hint balanced">{autoBalanceWarning}</div>}
       <div className="balance-summary">
-        <span>{`${t("清单输出", "Inventory output")}: ${draftSourceTotal}`}</span>
-        <span>{`${t("清单输入合计", "Inventory input total")}: ${draftInputTotal}`}</span>
+        <span>{`${t("清单输出", "Inventory output")}: ${sourceMissing ? "—" : draftSourceTotal} ${draftUnit}`}</span>
+        <span>{`${t("清单输入合计", "Inventory input total")}: ${inputMissing ? "—" : treatmentBatch && routeInput
+          ? (draftRows[routeInput.edgeId] ?? routeInput.amount) + " " + inputUnit
+          : canSum ? Number(draftInputTotal.toPrecision(12)) + " " + draftUnit : "—"}`}</span>
         <span>{`${t("外售量", "External sale")}: ${draftExternalSale}`}</span>
-        {allBalanced && <span className={Math.abs(balanceGap) < 1e-9 ? "ok" : "warn"}>{`${t("差值", "Gap")}: ${balanceGap}`}</span>}
+        {allBalanced && !sourceMissing && !inputMissing && <span className={Math.abs(balanceGap) < 1e-9 ? "ok" : "warn"}>{`${t("差值", "Gap")}: ${balanceGap}`}</span>}
       </div>
       <div className="balance-columns">
         <section className="balance-col source">
@@ -440,8 +473,11 @@ export function EdgeInspector({ edge, onClose }: Props) {
               <div className="amount-unit-row amount-unit-row-3">
                 <input
                   type="number"
-                  value={Number.isFinite(draftSourceTotal) ? draftSourceTotal : 0}
+                  aria-label={wasteTreatmentRoute ? t("分路产量", "Route output amount") : t("产量", "Output amount")}
+                  placeholder={sourceMissing ? t("待填写", "Required") : undefined}
+                  value={sourceMissing ? "" : Number.isFinite(draftSourceTotal) ? draftSourceTotal : 0}
                   onChange={(event) => {
+                    setSourceMissing(event.target.value === "");
                     const value = Number(event.target.value) || 0;
                     setDraftSourceTotal(value);
                   }}
@@ -449,6 +485,8 @@ export function EdgeInspector({ edge, onClose }: Props) {
                 <input
                   type="number"
                   min={0}
+                  aria-label={t("外售量", "External sale")}
+                  disabled={wasteTreatmentRoute}
                   value={Number.isFinite(draftExternalSale) ? draftExternalSale : 0}
                   onChange={(event) => {
                     const value = Number(event.target.value);
@@ -456,6 +494,7 @@ export function EdgeInspector({ edge, onClose }: Props) {
                   }}
                 />
                 <select
+                  aria-label={wasteTreatmentRoute ? t("分路产量单位", "Route output unit") : t("产量单位", "Output unit")}
                   value={draftUnit}
                   onChange={(event) => {
                     void onChangeDraftUnit(event.target.value);
@@ -477,7 +516,7 @@ export function EdgeInspector({ edge, onClose }: Props) {
           <div className="balance-list">
             {relationRows.map((row) => (
               <div className="balance-card" key={row.edgeId}>
-                <div className="balance-name">{row.targetName}</div>
+                <div className="balance-name">{rowDisplayName(row)}</div>
                 <div className="amount-unit-block">
                   <div className="amount-unit-label-row amount-unit-label-row-2">
                     <span>{t("输入量", "Input Amount")}</span>
@@ -486,8 +525,17 @@ export function EdgeInspector({ edge, onClose }: Props) {
                   <div className="amount-unit-row amount-unit-row-2">
                     <input
                       type="number"
-                      value={Number.isFinite(draftRows[row.edgeId] ?? row.amount) ? (draftRows[row.edgeId] ?? row.amount) : 0}
+                      aria-label={wasteTreatmentRoute ? t("分路输入量", "Route input amount") : `${rowDisplayName(row)} ${t("输入量", "input amount")}`}
+                      placeholder={missingRows.has(row.edgeId) ? t("待填写", "Required") : undefined}
+                      value={missingRows.has(row.edgeId) ? "" : (draftRows[row.edgeId] ?? row.amount)}
                       onChange={(event) => {
+                        const blank = event.target.value === "";
+                        setMissingRows((previous) => {
+                          const next = new Set(previous);
+                          if (blank) next.add(row.edgeId);
+                          else next.delete(row.edgeId);
+                          return next;
+                        });
                         const value = Number(event.target.value) || 0;
                         setDraftRows((prev) => ({
                           ...prev,
@@ -496,9 +544,10 @@ export function EdgeInspector({ edge, onClose }: Props) {
                       }}
                     />
                     <select
-                      value={draftUnit}
+                      aria-label={wasteTreatmentRoute ? t("分路输入单位", "Route input unit") : `${rowDisplayName(row)} ${t("输入单位", "input unit")}`}
+                      value={rowUnit(row)}
                       onChange={(event) => {
-                        void onChangeDraftUnit(event.target.value);
+                        void onChangeDraftUnit(event.target.value, row);
                       }}
                     >
                       {unitOptions.map((unit) => (
@@ -517,7 +566,7 @@ export function EdgeInspector({ edge, onClose }: Props) {
       </div>
 
       <div className="balance-actions bottom">
-        <button type="button" onClick={onAutoBalance}>
+        <button type="button" onClick={onAutoBalance} disabled={sourceMissing || treatmentBatch || !canSum}>
           {t("自动配平", "Auto Balance")}
         </button>
         <button type="button" className="primary" disabled={!canConfirm} onClick={onConfirm}>

@@ -21,6 +21,8 @@ from ..schemas import (
     HybridGraph,
     HybridNode,
     flow_semantic_to_exchange_type,
+    graph_exchange_type_to_flow_semantic,
+    is_elementary_flow_semantic,
 )
 from .flow_versions import ports_are_version_compatible
 
@@ -94,6 +96,35 @@ def normalize_graph_product_flags(graph: HybridGraph) -> None:
             port.isProduct = bool(port.isProduct)
         for port in node.outputs:
             port.isProduct = bool(port.isProduct)
+
+
+def find_declared_reference_product_port(node: HybridNode, candidates: list[FlowPort]) -> FlowPort | None:
+    reference = str(node.reference_product_flow_uuid or "").strip()
+    if not reference:
+        return None
+    direction = node.reference_product_direction
+    ports = [port for port in candidates if not direction or port.direction == direction]
+    return next((port for port in ports if port.id == reference), None) or next(
+        (port for port in ports if port.flowUuid == reference), None,
+    )
+
+
+def solver_reference_port(node: HybridNode, product_outputs: list[FlowPort]) -> FlowPort | None:
+    """Use the same reference for version binding and matrix preparation."""
+    # Waste treatment may declare an input as the reference product.
+    product_inputs = [
+        port for port in node.inputs
+        if port.isProduct and not is_elementary_flow_semantic(graph_exchange_type_to_flow_semantic(port.type))
+    ]
+    return (
+        find_declared_reference_product_port(node, [*product_outputs, *product_inputs])
+        or next(iter(product_outputs), None)
+        or next((port for port in node.outputs
+                 if not is_elementary_flow_semantic(graph_exchange_type_to_flow_semantic(port.type))), None)
+        or next(iter(product_inputs), None)
+        or next(iter(node.outputs), None)
+        or next(iter(node.inputs), None)
+    )
 
 
 # ── Port / handle resolution ────────────────────────────────────────────
@@ -641,8 +672,21 @@ def _port_external_sale_amount_in_flow_basis(port: FlowPort | None) -> float:
     return amount
 
 
-def validate_balanced_single_edge_conservation(graph: HybridGraph, *, tol: float = 1e-9) -> None:
-    """Balanced single-quantity edges must conserve after port unit switches are reversed."""
+def validate_balanced_single_edge_conservation(
+    graph: HybridGraph,
+    *,
+    unit_factors: dict[tuple[str, str], float] | None = None,
+    tol: float = 1e-9,
+) -> None:
+    """Compare balanced quantities in the reference unit of the flow's unit group."""
+    factors = unit_factors or {}
+
+    def to_reference_amount(port: FlowPort, amount: float) -> float:
+        switch = port.unitGroupSwitch if isinstance(port.unitGroupSwitch, dict) else {}
+        group = switch.get("sourceUnitGroup") or port.unitGroup or ""
+        unit = switch.get("sourceUnit") or port.unit
+        return amount * factors.get((str(group), str(unit)), 1.0)
+
     node_by_id = {node.id: node for node in graph.nodes}
     source_port_index: dict[tuple[str, str], FlowPort] = {}
     target_port_index: dict[tuple[str, str], FlowPort] = {}
@@ -684,15 +728,15 @@ def validate_balanced_single_edge_conservation(graph: HybridGraph, *, tol: float
             "edge_ids": [],
             "process_names": set(),
         })
-        row["inputs"] += _port_amount_in_flow_basis(target_port)
+        row["inputs"] += to_reference_amount(target_port, _port_amount_in_flow_basis(target_port))
         row["edge_ids"].append(edge.id)
         source_key = (edge.fromNode, source_port_id)
         if source_key not in row["output_keys"]:
             row["output_keys"].add(source_key)
-            row["outputs"] += _port_amount_in_flow_basis(source_port)
+            row["outputs"] += to_reference_amount(source_port, _port_amount_in_flow_basis(source_port))
         if source_key not in row["external_sale_keys"]:
             row["external_sale_keys"].add(source_key)
-            row["external_sales"] += _port_external_sale_amount_in_flow_basis(source_port)
+            row["external_sales"] += to_reference_amount(source_port, _port_external_sale_amount_in_flow_basis(source_port))
         row["process_names"].add(str(source_node.name or ""))
         row["process_names"].add(str(target_node.name or ""))
 
@@ -898,14 +942,37 @@ def validate_graph_text_encoding(
 # ── Orchestrator ────────────────────────────────────────────────────────
 
 
+def validate_graph_quantity_presence(graph: HybridGraph) -> None:
+    missing = [
+        {"node_id": node.id, "node_name": node.name, "port_id": port.id, "port_name": port.name, "bucket": bucket}
+        for node in graph.nodes
+        for bucket, ports in (("inputs", node.inputs), ("outputs", node.outputs), ("emissions", node.emissions))
+        for port in ports
+        if port.amount_missing
+    ]
+    if missing:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "EXCHANGE_AMOUNT_REQUIRED",
+                "message": "Enter an amount for each unfinished exchange before calculating.",
+                "evidence": missing[:200],
+            },
+        )
+
+
 def validate_graph_contract(
     graph: HybridGraph,
     *,
     require_non_empty: bool = False,
     allow_pts_nodes: bool = True,
+    require_complete_quantities: bool = False,
     require_balanced_conservation: bool = False,
+    unit_factors: dict[tuple[str, str], float] | None = None,
 ) -> None:
     """Run all non-DB graph contract checks in one call."""
+    if require_complete_quantities:
+        validate_graph_quantity_presence(graph)
     normalize_graph_product_flags(graph)
     normalize_graph_edge_port_ids(graph)
     _raise_if_duplicate_process_names_in_graph(graph=graph, scope_label="main_graph")
@@ -916,7 +983,7 @@ def validate_graph_contract(
     validate_market_input_constraints(graph)
     validate_non_product_input_constraints(graph)
     if require_balanced_conservation:
-        validate_balanced_single_edge_conservation(graph)
+        validate_balanced_single_edge_conservation(graph, unit_factors=unit_factors)
 
     if require_non_empty and not is_graph_non_empty(graph.model_dump()):
         raise HTTPException(status_code=400, detail="Empty graph is not allowed")

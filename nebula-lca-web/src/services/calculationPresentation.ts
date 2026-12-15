@@ -7,6 +7,57 @@ export type CalculationCoverage = {
 
 type RecordLike = Record<string, unknown> | null | undefined;
 
+export function readProductIndicatorValue(row: unknown, column: number): number | null {
+  const entry: unknown = Array.isArray(row) ? row[column] : column === 0 ? row : undefined;
+  if (typeof entry !== "number" && (typeof entry !== "string" || !entry.trim())) {
+    return null;
+  }
+  const value = Number(entry);
+  return Number.isFinite(value) ? value : null;
+}
+
+type ProductUnitBasis = {
+  unit: string;
+  unitGroup?: string;
+  flowDefaultUnit?: string;
+  flowDefaultUnitGroup?: string;
+  resultFactorToFlowDefaultUnit?: number;
+};
+
+export function targetQuantityInProductUnits(
+  quantity: number,
+  targetUnit: string,
+  product: ProductUnitBasis,
+  unitFactors: ReadonlyMap<string, number>,
+  referenceUnits: ReadonlyMap<string, string>,
+): number | null {
+  if (!targetUnit || targetUnit === product.unit) return quantity;
+  if (!product.unit) return null;
+  const factorFor = (group: string | undefined, unit: string) => {
+    if (!group) return undefined;
+    const factor = unitFactors.get(`${group}::${unit}`) ?? (referenceUnits.get(group) === unit ? 1 : undefined);
+    return factor !== undefined && Number.isFinite(factor) && factor > 0 ? factor : undefined;
+  };
+  const targetFactor = factorFor(product.unitGroup, targetUnit);
+  const productFactor = factorFor(product.unitGroup, product.unit);
+  if (targetFactor !== undefined && productFactor !== undefined) {
+    const amount = quantity * (targetFactor / productFactor);
+    return Number.isFinite(amount) && amount > 0 ? amount : null;
+  }
+  const flowDefaultUnit = product.flowDefaultUnit;
+  const conversion = product.resultFactorToFlowDefaultUnit;
+  if (!flowDefaultUnit || conversion === undefined || !Number.isFinite(conversion) || conversion <= 0) return null;
+  const flowDefaultTargetFactor = factorFor(product.flowDefaultUnitGroup, targetUnit);
+  const flowDefaultFactor = factorFor(product.flowDefaultUnitGroup, flowDefaultUnit);
+  const quantityInDefaultUnit = targetUnit === flowDefaultUnit
+    ? quantity
+    : flowDefaultTargetFactor !== undefined && flowDefaultFactor !== undefined
+      ? quantity * (flowDefaultTargetFactor / flowDefaultFactor)
+      : null;
+  const amount = quantityInDefaultUnit === null ? NaN : quantityInDefaultUnit * conversion;
+  return Number.isFinite(amount) && amount > 0 ? amount : null;
+}
+
 function readCount(value: unknown): number {
   const parsed = typeof value === "number" ? value : Number(value ?? 0);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;

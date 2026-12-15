@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import time
+from numpy.linalg import LinAlgError
 
 from app.core.schema import (
     ComputeRequest,
@@ -192,6 +193,11 @@ def compute(req: ComputeRequest) -> ComputeResponse:
     return solve_compute(req)
 
 
+@router.post("/technosphere")
+def technosphere(payload: LciaPayload) -> dict:
+    return build_matrices_from_snapshot(payload.snapshot)["A"]
+
+
 @router.post("/lcia", response_model=LciaResponse)
 def lcia(payload: LciaPayload) -> LciaResponse:
     total_started_at = time.perf_counter()
@@ -237,6 +243,10 @@ def lcia(payload: LciaPayload) -> LciaResponse:
         solve_started_at = time.perf_counter()
         lcia_matrix = compute_lcia(base["A"], b_matrix, c_matrix)
         solve_seconds = time.perf_counter() - solve_started_at
+    except LinAlgError as exc:
+        raise HTTPException(status_code=400, detail={
+            "code": "TECHNOSPHERE_MATRIX_SINGULAR", "message": str(exc),
+        }) from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

@@ -1,12 +1,14 @@
 import { getApiBase } from "../../apiBase";
 import { useUpdateNodeInternals, type NodeProps } from "@xyflow/react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import type React from "react";
 import type { FlowPort, LcaNodeData } from "../../model/node";
 import { fetchFlowReferenceCached } from "../../services/flowReferenceCache";
 import { useLcaGraphStore } from "../../store/lcaGraphStore";
 import { getLocalizedText } from "../../utils/localizedText";
 import { GraphPortRow, HiddenGraphPortHandles } from "../SharedGraph/GraphPortRow";
+import { connectedPortNames, countVisibleFlows, portPresentation } from "./portPresentation";
 
 const API_BASE = getApiBase();
 
@@ -38,6 +40,7 @@ export function LcaProcessNode(props: NodeProps) {
   const connectedSourceInputLabelByPortId = useLcaGraphStore(
     (state) => state.graphRelations.marketInputDisplayByNodeId.get(props.id) ?? EMPTY_PORT_LABELS,
   );
+  const portNames = useLcaGraphStore(useShallow((state) => connectedPortNames(state.graphRelations, props.id)));
   const uiLanguage = useLcaGraphStore((state) => state.uiLanguage);
   const activeCanvasKind = useLcaGraphStore((state) => state.activeCanvasKind);
   const isNodeDragging = useLcaGraphStore((state) => state.isNodeDragging);
@@ -77,14 +80,8 @@ export function LcaProcessNode(props: NodeProps) {
   const isDragRelevant =
     !isNodeDragging || draggingNodeIds.has(props.id) || dragAdjacentNodeIds.has(props.id);
   const freezeNodeContent = isNodeDragging && !isDragRelevant;
-  const outputFlowCount = rawVisibleOutputs.reduce<Map<string, number>>((acc, port) => {
-    const key = String(port.flowUuid ?? "").trim();
-    if (!key) {
-      return acc;
-    }
-    acc.set(key, (acc.get(key) ?? 0) + 1);
-    return acc;
-  }, new Map());
+  const inputFlowCount = countVisibleFlows(visibleInputs);
+  const outputFlowCount = countVisibleFlows(visibleOutputs);
   const hiddenInputs =
     data.nodeKind === "pts_module" || isNodeDragging
       ? []
@@ -110,11 +107,7 @@ export function LcaProcessNode(props: NodeProps) {
   const missingProduct =
     (data.nodeKind === "unit_process" || data.nodeKind === "market_process" || data.nodeKind === "lci_dataset") &&
     !hasProduct;
-  const emptyPtsGraph =
-    data.nodeKind === "pts_module" &&
-    data.inputs.filter((port) => port.type !== "biosphere").length === 0 &&
-    data.outputs.filter((port) => port.type !== "biosphere").length === 0 &&
-    !String(data.referenceProduct ?? "").trim();
+  const draftPts = data.nodeKind === "pts_module" && !data.ptsPublishedVersion && !data.ptsPublishedArtifactId;
   const kindLabel =
     data.nodeKind === "unit_process" || data.nodeKind === "market_process"
       ? uiLanguage === "zh"
@@ -302,28 +295,6 @@ export function LcaProcessNode(props: NodeProps) {
         });
         if (Object.keys(patch).length > 0) {
           setFlowNameEnByUuid((prev) => ({ ...prev, ...patch }));
-          updateNode(props.id, (node) => {
-            const patchPorts = (ports: FlowPort[]) =>
-              ports.map((port) => {
-                const flowUuid = String(port.flowUuid ?? "").trim();
-                const flowNameEn = flowUuid ? String(patch[flowUuid] ?? "").trim() : "";
-                if (!flowNameEn || String(port.flowNameEn ?? "").trim() === flowNameEn) {
-                  return port;
-                }
-                return {
-                  ...port,
-                  flowNameEn,
-                };
-              });
-            return {
-              ...node,
-              data: {
-                ...node.data,
-                inputs: patchPorts(node.data.inputs),
-                outputs: patchPorts(node.data.outputs),
-              },
-            };
-          });
         }
         if (Object.keys(zhPatch).length > 0) {
           setFlowNameZhByUuid((prev) => ({ ...prev, ...zhPatch }));
@@ -335,7 +306,7 @@ export function LcaProcessNode(props: NodeProps) {
     return () => {
       canceled = true;
     };
-  }, [activeCanvasKind, data.nodeKind, flowNameEnByUuid, flowNameZhByUuid, props.id, uiLanguage, updateNode, visibleFlowUuids, visibleInputs, visibleOutputs]);
+  }, [activeCanvasKind, data.nodeKind, flowNameEnByUuid, flowNameZhByUuid, uiLanguage, visibleFlowUuids, visibleInputs, visibleOutputs]);
 
   useEffect(() => {
     // React Flow requires an internals refresh when dynamic handles change.
@@ -387,13 +358,14 @@ export function LcaProcessNode(props: NodeProps) {
           direction="input"
           portId={input.id}
           label={inputLabel}
+          {...(!marketProcess && data.nodeKind === "unit_process" && portPresentation(input, inputLabel, portNames, inputFlowCount))}
           rowStyle={itemStyle}
           labelStyle={inputLabelStyle}
           handleStyle={activeHandleStyle}
         />
       );
     });
-  }, [activeHandleStyle, freezeNodeContent, inputLabelStyle, itemStyle, visibleInputs]);
+  }, [activeHandleStyle, freezeNodeContent, inputLabelStyle, itemStyle, visibleInputs, portNames, inputFlowCount, marketProcess, data.nodeKind]);
 
   const liveOutputRows = useMemo(() => {
     if (freezeNodeContent && stableIoSectionsRef.current) {
@@ -410,13 +382,14 @@ export function LcaProcessNode(props: NodeProps) {
           direction="output"
           portId={output.id}
           label={outputLabel}
+          {...(!marketProcess && data.nodeKind === "unit_process" && portPresentation(output, outputLabel, portNames, outputFlowCount))}
           rowStyle={outputItemStyle}
           labelStyle={outputLabelStyle}
           handleStyle={activeHandleStyle}
         />
       );
     });
-  }, [activeHandleStyle, data.nodeKind, freezeNodeContent, outputFlowCount, outputItemStyle, outputLabelStyle, visibleOutputs]);
+  }, [activeHandleStyle, data.nodeKind, freezeNodeContent, outputFlowCount, outputItemStyle, outputLabelStyle, visibleOutputs, portNames, marketProcess]);
 
   const showEmptyInputs = freezeNodeContent && stableIoSectionsRef.current
     ? stableIoSectionsRef.current.showEmptyInputs
@@ -458,27 +431,31 @@ export function LcaProcessNode(props: NodeProps) {
             }}
           />
         ) : (
-          <span className="lca-node-title-text" title={data.name} onClick={() => setEditingName(true)}>
+          <span className="lca-node-title-text" title={data.name} onClick={isLockedImport ? undefined : () => setEditingName(true)}>
             {data.name}
           </span>
         )}
       </div>
       <div className="lca-node-subtitle">{`${kindLabel}${roleLabel} | ${modeLabel}`}</div>
-      {(isLockedImport || emptyPtsGraph || missingProduct) && (
+      {(isLockedImport || draftPts || missingProduct) && (
         <div className="lca-node-badges">
           {isLockedImport && <span className="lca-node-badge lock">{uiLanguage === "zh" ? "只读导入" : "Read-only import"}</span>}
-          {emptyPtsGraph && <span className="lca-node-badge warn">{uiLanguage === "zh" ? "内部为空" : "Empty graph"}</span>}
+          {draftPts && <span className="lca-node-badge warn">{uiLanguage === "zh" ? "未发布草稿" : "Unpublished draft"}</span>}
           {missingProduct && <span className="lca-node-badge warn">{uiLanguage === "zh" ? "未定义产品" : "No product"}</span>}
         </div>
       )}
 
-      <div style={sectionTitleStyle}>{ioLabels.inputs}</div>
-      {liveInputRows}
-      {showEmptyInputs && <div style={itemStyle}>{ioLabels.none}</div>}
+      <div data-port-drop-direction="input">
+        <div style={sectionTitleStyle}>{ioLabels.inputs}</div>
+        {liveInputRows}
+        {showEmptyInputs && <div style={itemStyle}>{ioLabels.none}</div>}
+      </div>
 
-      <div style={sectionTitleStyle}>{ioLabels.outputs}</div>
-      {liveOutputRows}
-      {showEmptyOutputs && <div style={itemStyle}>{ioLabels.none}</div>}
+      <div data-port-drop-direction="output">
+        <div style={sectionTitleStyle}>{ioLabels.outputs}</div>
+        {liveOutputRows}
+        {showEmptyOutputs && <div style={itemStyle}>{ioLabels.none}</div>}
+      </div>
       <div style={{ position: "absolute", inset: 0, overflow: "hidden", pointerEvents: "none" }}>
         {hiddenInputs.map((input, index) => {
           const top = getHiddenHandleTop("inputs", index, hiddenInputs.length);

@@ -1,0 +1,105 @@
+.canvas-tool-column,
+.canvas-project-tools,
+.canvas-status-switch,
+.canvas-popover {
+  position: absolute;
+  z-index: 7;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px;
+  border: 1px solid #d2dde7;
+  border-radius: 9px;
+  background: #fff;
+  box-shadow: 0 5px 16px rgb(31 55 83 / 9%);
+  color: #33465f;
+}
+
+.canvas-tool-column {
+  top: 18px;
+  left: 16px;
+  flex-direction: column;
+  padding: 7px;
+  gap: 6px;
+  max-height: calc(100% - 36px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.canvas-tool-divider {
+  width: 22px;
+  border-top: 1px solid #dae3eb;
+  margin: 2px 0;
+}
+
+.canvas-tool {
+  flex: none;
+  display: inline-grid;
+  width: 32px;
+  height: 32px;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 0;
+  font-size: 11px;
+  font-weight: 650;
+  background: transparent;
+  color: #50647d;
+  cursor: pointer;
+}
+
+.canvas-tool-column .canvas-tool { border-color: #dbe3ea; }
+.canvas-tool-column .canvas-tool:first-child { color: #2563eb; }
+.canvas-tool:disabled { opacity: .45; cursor: default; }
+.canvas-tool:hover:not(:disabled), .canvas-popover button:hover:not(:disabled) { color: #1e5ace; background: #edf5ff; }
+.canvas-tool[aria-pressed="true"], .canvas-tool[aria-expanded="true"] {
+  color: white;
+  background: #3479e9;
+  border-color: #3479e9;
+}
+
+.canvas-tools :focus-visible, .process-palette :focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 1px;
+}
+
+.canvas-status-switch {
+  top: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.canvas-project-tools { top: 18px; right: 16px; }
+.canvas-popover {
+  z-index: 9;
+  flex-direction: column;
+  align-items: stretch;
+  font-size: 13px;
+  gap: 1px;
+}
+.canvas-pts-menu { left: 72px; top: min(226px, calc(100% - 130px)); }
+.canvas-settings { right: 16px; top: 68px; }
+.canvas-popover button, .canvas-popover label {
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  text-align: left;
+  color: inherit;
+  padding: 9px 10px;
+  font: inherit;
+  cursor: pointer;
+}
+.canvas-popover label { display: flex; align-items: center; gap: 8px; }
+.canvas-popover input { accent-color: #2563eb; margin: 0; }
+.canvas-popover button:disabled { color: #8190a3; cursor: default; }
+.graph-canvas .react-flow__controls { bottom: 2px; left: 10px; }
+.graph-canvas .react-flow__controls-fitview { display: none; }
+
+@media (max-height: 630px) {
+  .graph-canvas .react-flow__controls { right: 0; left: auto; flex-direction: row; }
+}
+@media (max-width: 550px) {
+  .canvas-project-tools { right: 8px; top: 74px; flex-direction: column; }
+  .canvas-settings { right: 8px; top: 158px; }
+  .canvas-tool-column { left: 8px; }
+}

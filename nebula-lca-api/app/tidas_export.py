@@ -5,23 +5,32 @@ Exports project models to TIDAS bundle ZIP format compatible with existing impor
 
 import io
 import json
+import math
 import zipfile
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from .allocation import calculate_product_allocation, collect_multi_product_unit_group_violations
+from .services.flow_versions import bundle_flow_snapshots
 from .flow_unit_semantics import (
+    _unit_factor,
     build_unit_reference_maps,
     collect_flow_default_unit_conversion_violations,
     resolve_flow_port_unit_semantics,
 )
-from .models import Model, ModelVersion, FlowRecord, ReferenceProcess, UnitDefinition
-from .schemas import HybridGraph
+from .models import LciProcessVector, Model, ModelVersion, FlowRecord, ReferenceProcess, UnitDefinition
+from .schemas import HybridGraph, HybridNode, is_generated_carbon_release, is_waste_flow_semantic
+from .services.graph_contract import _resolve_edge_port_id, find_declared_reference_product_port
+from .services.tidas_layout import _apply_tidas_node_positions
+from .services.lci_runtime import (
+    InventoryIntegrityError, _is_vector_backed_process_uuid, expand_lci_vectors_into_graph, linked_inventory_changed,
+)
 from .tidas_reference import (
     get_tidas_flow_property_reference,
     get_tidas_flow_property_bundle_info,
@@ -285,6 +294,7 @@ def _scan_source_space(
     """
     # Collect elementary flows grouped by source space
     blocked_by_space: dict[str, list[str]] = {}  # space -> [flow_uuids]
+    local_ef_ids: set[str] | None = None
 
     for flow_uuid in flow_uuids:
         flow_record = db.get(FlowRecord, flow_uuid)
@@ -300,6 +310,19 @@ def _scan_source_space(
 
         source = str(flow_record.source or "").strip()
         space = _classify_source_space(source)
+        # A bundle import records the transport as source. Require a local EF
+        # identity before allowing that elementary flow to be re-exported.
+        if source == "tidas_bundle_import" and not flow_record.is_custom and flow_record.tidas_compatible:
+            if local_ef_ids is None:
+                from .ingest import _resolve_default_ef31_flow_index_path, load_ef31_flow_uuid_set
+
+                index = _resolve_default_ef31_flow_index_path()
+                try:
+                    local_ef_ids = load_ef31_flow_uuid_set(str(index)) if index else set()
+                except (OSError, ValueError):
+                    local_ef_ids = set()
+            if flow_uuid in local_ef_ids:
+                space = SOURCE_SPACE_EF_TIANGONG
 
         if space == SOURCE_SPACE_EF_TIANGONG:
             # Allowed – no action needed
@@ -630,6 +653,10 @@ def _derive_model_reference_product(model: Model, graph_json: dict) -> str | Non
 
 
 def _derive_model_functional_unit(model: Model, graph_json: dict) -> str | None:
+    if _read_target_product_config(graph_json):
+        target = graph_json["metadata"]["project_preferences"]["target_product"]
+        if target.get("quantity_mode") == "functional_unit" and _target_instance_factor(graph_json):
+            return str(graph_json["functionalUnit"]).strip()
     explicit = str(model.functional_unit or "").strip()
     if explicit:
         return explicit
@@ -738,7 +765,7 @@ def _identify_product_outputs(
 
     A product output is:
     - isProduct=True, OR
-    - flow_type is "Product flow" or "waste_flow" (looked up by flowUuid)
+    - flow_type is "Product flow" (looked up by flowUuid)
 
     Args:
         outputs: List of output ports
@@ -759,7 +786,7 @@ def _identify_product_outputs(
             flow_uuid = port.get("flowUuid")
             if flow_uuid:
                 flow_type = flow_type_map.get(flow_uuid, "")
-                is_product = flow_type in ("Product flow", "waste_flow")
+                is_product = flow_type == "Product flow"
 
         if is_product:
             product_outputs.append(port)
@@ -800,19 +827,11 @@ def _select_reference_flow(
 
     explicit_uuid = str(reference_product_flow_uuid or "").strip()
     explicit_name = str(reference_product_name or "").strip()
-    if explicit_uuid or explicit_name:
-        for port in product_outputs:
-            flow_uuid = str(port.get("flowUuid") or "").strip()
-            port_id = str(port.get("id") or "").strip()
-            port_name = str(port.get("name") or "").strip()
-            if explicit_uuid and explicit_uuid in {flow_uuid, port_id}:
-                ref_port = port
-                ref_flow_uuid = port.get("flowUuid")
-                report.reference_flow_by_process[process_uuid] = ref_flow_uuid
-                return ref_port, ref_flow_uuid
-            if explicit_name and port_name == explicit_name:
-                ref_port = port
-                ref_flow_uuid = port.get("flowUuid")
+    for key, expected in (("id", explicit_uuid), ("flowUuid", explicit_uuid), ("name", explicit_name)):
+        if expected:
+            ref_port = next((port for port in product_outputs if str(port.get(key) or "").strip() == expected), None)
+            if ref_port is not None:
+                ref_flow_uuid = ref_port.get("flowUuid")
                 report.reference_flow_by_process[process_uuid] = ref_flow_uuid
                 return ref_port, ref_flow_uuid
 
@@ -954,6 +973,22 @@ def _tidas_name(
             route_en or TIDAS_ROUTE_PLACEHOLDER_EN,
         ),
     }
+
+
+def _tidas_process_name(name, name_en, catalog_process):
+    # The editor label may already include route, location and unit qualifiers.
+    # Keep the original localized fields unless the user renamed the process.
+    result = _tidas_name(name, name_en)
+    if not isinstance(catalog_process, dict):
+        return result
+    original = catalog_process.get("tidas_process_name")
+    if isinstance(original, dict) and original.get("baseName") and any(
+        name == catalog_process.get(key) for key in ("process_name", "process_name_zh", "process_name_en")
+    ):
+        for key in ("baseName", "treatmentStandardsRoutes", "mixAndLocationTypes", "functionalUnitFlowProperties"):
+            if original.get(key):
+                result[key] = original[key]
+    return result
 
 
 def _classification_information(label: Any | None, dataset_type: str | None = None, class_id: str = "0") -> dict:
@@ -1303,14 +1338,17 @@ def _build_tidas_exchange(exc: dict, allocation_factors: dict | None = None, ref
     direction = _exchange_direction(exc.get("direction"))
     raw_amount = exc.get("amount") if "amount" in exc else exc.get("meanAmount")
     amount = 1 if raw_amount is None and direction == "Output" and internal_id == ref_internal_id else _exchange_amount(raw_amount)
+    amount_missing = exc.get("amount_missing") is True
+    amount_text = "0" if amount == 0 else str(amount)
     tidas_exc: dict[str, Any] = {
         "@dataSetInternalID": internal_id,
         "referenceToFlowDataSet": _reference_to_flow(flow_uuid, exc.get("port_name") or exc.get("name") or flow_uuid),
         "exchangeDirection": direction,
-        "meanAmount": str(amount),
-        "resultingAmount": str(amount),
+        "meanAmount": None if amount_missing else amount_text,
         "dataDerivationTypeStatus": str(exc.get("dataDerivationTypeStatus") or "Unknown derivation"),
     }
+    if not amount_missing:
+        tidas_exc["resultingAmount"] = amount_text
     # Keep original port id for Nebula roundtrip
     original_id = exc.get("internal_id")
     if original_id is not None:
@@ -1322,7 +1360,9 @@ def _build_tidas_exchange(exc: dict, allocation_factors: dict | None = None, ref
         if factor is not None:
             tidas_exc["allocations"] = {
                 "allocation": {
-                    "@allocatedFraction": str(int(round(factor * 100))) if factor == int(factor * 100) else f"{factor * 100:g}",
+                    "@internalReferenceToCoProduct": internal_id,
+                    # Scientific-only imports cannot recover digits from the editable graph.
+                    "@allocatedFraction": format((Decimal(str(factor)) * 100).normalize(), "f"),
                 }
             }
             tidas_exc["json_tg_allocation"] = {
@@ -1359,6 +1399,17 @@ def _build_flow_data(db: Session, flow_uuid: str, report: ExportReport) -> dict 
         "classificationInformation": _classification_information(category_label, dataset_type="flow"),
         "common:generalComment": _localized_items(TIDAS_GENERATED_COMMENT, TIDAS_GENERATED_COMMENT),
     }
+
+    if _flow_type_for_tidas(flow_record.flow_type) == "Elementary flow":
+        parts = [part.strip() for part in (flow_record.compartment or "").split(";") if part.strip()]
+        sub = getattr(flow_record, "subcompartment", None)
+        if parts and isinstance(sub, str) and sub.strip() and sub.strip() != parts[-1]:
+            parts.append(sub.strip())
+        dsi["classificationInformation"] = {
+            "common:elementaryFlowCategorization": {
+                "common:category": [{"@level": str(i), "#text": part} for i, part in enumerate(parts)]
+            }
+        } if parts else {}
 
     if flow_record.source_updated_at:
         dsi["common:timeStamp"] = flow_record.source_updated_at
@@ -1405,12 +1456,31 @@ def _build_process_data(
     model: Model | None = None,
     flow_type_map: dict[str, str] | None = None,
     process_exchange_overrides: dict[str, list[dict[str, Any]]] | None = None,
+    *,
+    unit_conversion_blocking: list[dict] | None = None,
 ) -> dict | None:
     """Build a TIDAS/ILCD-style processDataSet for a single process."""
     ref_process = db.get(ReferenceProcess, process_uuid)
+    graph_node = next((
+        node for node in graph_json.get("nodes", [])
+        if isinstance(node, dict) and process_uuid in (node.get("process_uuid"), node.get("id"))
+    ), None)
+    catalog_process = ref_process.process_json if ref_process is not None else None
+    # Bundle import also registers the original Process as a catalog record.
+    # Re-export of an editable canvas must read the current saved exchanges.
+    editable_bundle_node = (
+        isinstance(catalog_process, dict)
+        and catalog_process.get("source") == "tidas_bundle_process_import"
+        and graph_node is not None
+        and graph_node.get("node_kind") in {"unit_process", "market_process"}
+    )
 
-    if ref_process is not None and ref_process.process_json:
-        existing = ref_process.process_json
+    embedded_inventory = graph_node and graph_node.get("node_kind") == "lci_dataset" and any(
+        port.get("type") == "biosphere"
+        for side in ("inputs", "outputs") for port in graph_node.get(side) or []
+    )
+    if catalog_process and not editable_bundle_node and not embedded_inventory:
+        existing = catalog_process
         if "processDataSet" in existing and isinstance(existing["processDataSet"], dict):
             existing_root = existing["processDataSet"]
             if existing_root.get("@xmlns") and existing_root.get("administrativeInformation"):
@@ -1450,16 +1520,10 @@ def _build_process_data(
             if exc.get("direction") == "output"
         ]
     else:
-        graph = HybridGraph.model_validate(graph_json)
-        node_data = None
-        for node in graph.nodes:
-            if node.process_uuid == process_uuid or node.id == process_uuid:
-                node_data = node
-                break
-
-        if node_data is None:
+        if graph_node is None:
             report.add_error(f"Process node not found in graph: {process_uuid}")
             return None
+        node_data = HybridNode.model_validate(graph_node)
 
         process_name = node_data.name
         process_name_en = None
@@ -1483,6 +1547,53 @@ def _build_process_data(
                 report.add_error(
                     f"Flow {semantics.flow_uuid} cannot be converted back to its default unit for TIDAS export: {semantics.reason}"
                 )
+            amount = semantics.amount_in_flow_default_unit if semantics.ok else port.amount
+            unit = semantics.flow_default_unit or port.unit
+            unit_group = semantics.flow_default_unit_group or port.unitGroup
+            if not port.flow_version and semantics.ok and not semantics.unit_group_switch:
+                # The ILCD exchange inherits the unit declared by its Flow
+                # dataset, while the editable graph keeps the original port unit.
+                flow_record = db.get(FlowRecord, port.flowUuid)
+                if (
+                    flow_record and unit_group and flow_record.unit_group == unit_group
+                    and flow_record.default_unit and flow_record.default_unit != unit
+                ):
+                    emitted_unit = flow_record.default_unit
+                    current_factor = _unit_factor(
+                        unit_factor_by_group_and_name, reference_unit_by_group, unit_group, unit,
+                    )
+                    emitted_factor = _unit_factor(
+                        unit_factor_by_group_and_name, reference_unit_by_group, unit_group, emitted_unit,
+                    )
+                    valid_factors = all(
+                        factor is not None and math.isfinite(factor) and factor > 0
+                        for factor in (current_factor, emitted_factor)
+                    )
+                    if valid_factors:
+                        amount = float(amount) * current_factor / emitted_factor
+                        unit = emitted_unit
+                    else:
+                        message = f"Cannot express flow {port.flowUuid} in its TIDAS reference unit {emitted_unit}."
+                        if unit_conversion_blocking is None:
+                            raise ExportError(message)
+                        unit_conversion_blocking.append({
+                            "code": "FLOW_DEFAULT_UNIT_CONVERSION_REQUIRED",
+                            "message": message,
+                            "details": {
+                                "node_id": node_data.id,
+                                "node_name": node_data.name,
+                                "process_uuid": process_uuid,
+                                "port_id": port.id,
+                                "flow_uuid": port.flowUuid,
+                                "flow_name": port.name,
+                                "current_unit": semantics.current_unit,
+                                "current_unit_group": semantics.current_unit_group,
+                                "flow_default_unit": emitted_unit,
+                                "flow_default_unit_group": unit_group,
+                                "reason": "invalid_tidas_reference_unit_conversion_factor",
+                                "repair_target": "unit_group",
+                            },
+                        })
             unit_group_switch = dict(semantics.unit_group_switch or {})
             unit_group_switch.pop("sourceAmount", None)
             unit_group_switch.pop("source_amount", None)
@@ -1493,9 +1604,10 @@ def _build_process_data(
                 "flow_uuid": port.flowUuid,
                 "direction": direction,
                 "port_name": port.name,
-                "amount": semantics.amount_in_flow_default_unit if semantics.ok else port.amount,
-                "unit": semantics.flow_default_unit or port.unit,
-                "unit_group": semantics.flow_default_unit_group or port.unitGroup,
+                "amount": amount,
+                **({"amount_missing": True} if port.amount_missing else {}),
+                "unit": unit,
+                "unit_group": unit_group,
                 "current_amount": port.amount,
                 "current_unit": semantics.current_unit,
                 "current_unit_group": semantics.current_unit_group,
@@ -1505,7 +1617,10 @@ def _build_process_data(
             return result
 
         for port in node_data.inputs:
-            exchanges.append(_port_exchange(port, "input"))
+            # Generated releases live in the editor's input list. Standard
+            # exchanges must carry their physical direction without editor metadata.
+            release = node_data.node_kind != "lci_dataset" and is_generated_carbon_release(vars(port))
+            exchanges.append(_port_exchange(port, "output" if release else "input"))
         for port in node_data.outputs:
             output_exchange = _port_exchange(port, "output")
             output_exchange["allocationFactor"] = port.allocationFactor
@@ -1518,15 +1633,31 @@ def _build_process_data(
             allocation_source_ports,
             flow_type_map,
         )
-        ref_port, ref_flow_uuid = _select_reference_flow(
-            product_outputs,
-            process_uuid,
-            model,
-            report,
-            process_reference_product_flow_uuid,
-            process_reference_product,
-        )
-        ref_internal_id = str(ref_port.get("id") if ref_port else "")
+        # A treatment service is quantified by waste received. Its first
+        # physical output can be an emission and cannot serve as the reference.
+        treatment_inputs = [
+            port for port in node_data.inputs
+            if port.isProduct and port.type != "biosphere"
+            and is_waste_flow_semantic((flow_type_map or {}).get(port.flowUuid))
+        ]
+        treatment_ref = find_declared_reference_product_port(node_data, treatment_inputs)
+        if (not product_outputs and len(treatment_inputs) == 1
+                and not process_reference_product_flow_uuid and node_data.reference_product_direction != "output"):
+            treatment_ref = treatment_inputs[0]
+        if treatment_ref is not None:
+            ref_internal_id = treatment_ref.id
+            ref_flow_uuid = treatment_ref.flowUuid
+            report.reference_flow_by_process[process_uuid] = ref_flow_uuid
+        else:
+            ref_port, ref_flow_uuid = _select_reference_flow(
+                product_outputs,
+                process_uuid,
+                model,
+                report,
+                process_reference_product_flow_uuid,
+                process_reference_product,
+            )
+            ref_internal_id = str(ref_port.get("id") if ref_port else "")
 
     if not ref_internal_id:
         reference_candidates = _identify_product_outputs(allocation_source_ports, flow_type_map)
@@ -1551,6 +1682,11 @@ def _build_process_data(
         (exc for exc in exchanges if str(exc.get("internal_id") or "0") == ref_internal_id),
         None,
     )
+    reference_amount = (reference_exchange or {}).get("amount")
+    if (reference_exchange or {}).get("amount_missing") is True:
+        reference_amount = None
+    elif reference_amount is None:
+        reference_amount = 1
 
     product_outputs = _identify_product_outputs(allocation_source_ports, flow_type_map)
     allocation_factors = _calculate_allocation_factors(product_outputs, None, process_uuid, report, db) if product_outputs else {}
@@ -1608,7 +1744,7 @@ def _build_process_data(
         "processInformation": {
             "dataSetInformation": {
                 "common:UUID": _tidas_uuid(process_uuid),
-                "name": _tidas_name(process_name, process_name_en),
+                "name": _tidas_process_name(process_name, process_name_en, catalog_process),
                 "classificationInformation": _classification_information("Unclassified", dataset_type="process"),
                 "common:generalComment": _localized_items(TIDAS_GENERATED_COMMENT, TIDAS_GENERATED_COMMENT),
             },
@@ -1643,11 +1779,7 @@ def _build_process_data(
             "reference_flow_internal_id": ref_internal_id,
             "reference_flow_source_uuid": ref_flow_uuid,
             "reference_quantity": {
-                "amount": (
-                    reference_exchange.get("amount")
-                    if reference_exchange and reference_exchange.get("amount") is not None
-                    else 1
-                ),
+                "amount": reference_amount,
                 "unit": reference_exchange.get("unit") if reference_exchange else None,
             },
             "exchanges": exchanges,
@@ -1655,16 +1787,268 @@ def _build_process_data(
     }
 
 
+def _lifecycle_reference_instance_id(
+    graph_json: dict, process_instances: list[dict], reference_product: str | None,
+) -> str:
+    if not process_instances:
+        return "0"
+
+    target = _read_target_product_config(graph_json)
+    target_process = target.get("process_uuid")
+    target_flow = target.get("flow_uuid")
+    nodes_by_id = {
+        str(node["id"]): node for node in graph_json.get("nodes", [])
+        if isinstance(node, dict) and node.get("id")
+    }
+    target_instances = []
+    named_instances = []
+    for instance in process_instances:
+        node = nodes_by_id.get(instance["node_id"], {})
+        product_outputs = [port for port in node.get("outputs", []) if port.get("isProduct")]
+        reference_flow = node.get("reference_product_flow_uuid")
+        matches_flow = target_flow and (
+            reference_flow == target_flow or any(port.get("flowUuid") == target_flow for port in product_outputs)
+        )
+        matches_target = instance["process_uuid"] == target_process if target_process else matches_flow
+        if matches_target:
+            target_instances.append(instance["internal_id"])
+
+        if reference_product and (
+            str(node.get("reference_product") or "").strip() == reference_product
+            or any(str(port.get("name") or "").strip() == reference_product for port in product_outputs)
+        ):
+            named_instances.append(instance["internal_id"])
+
+    if len(target_instances) == 1:
+        return target_instances[0]
+    if len(named_instances) == 1:
+        return named_instances[0]
+    return process_instances[0]["internal_id"]
+
+
+def _target_request(graph: dict) -> tuple[str, dict, float, str] | None:
+    """Bind a requested quantity to one reference output, preserving the requested unit."""
+    target = _read_target_product_config(graph)
+    if not target.get("process_uuid") or not target.get("flow_uuid"):
+        return None
+    config = graph["metadata"]["project_preferences"]["target_product"]
+    node_id = config.get("node_id") or config.get("nodeId")
+    port_id = config.get("port_id") or config.get("portId")
+    nodes = [node for node in graph.get("nodes", []) if isinstance(node, dict)
+             and node.get("process_uuid") == target["process_uuid"]
+             and (not node_id or node.get("id") == node_id)
+             and node.get("reference_product_direction") != "input"]
+    if len(nodes) != 1:
+        return None
+    node = nodes[0]
+    reference = node.get("reference_product_flow_uuid")
+    products = [p for p in node.get("outputs") or [] if p.get("isProduct") and p.get("type") != "biosphere"]
+    if not reference and len(products) == 1:
+        reference = products[0]["flowUuid"]
+    if reference != target["flow_uuid"]:
+        return None
+    ports = [p for p in node.get("outputs") or [] if p.get("flowUuid") == reference
+             and p.get("type") != "biosphere" and (not port_id or p.get("id") == port_id)]
+    if len(ports) != 1:
+        return None
+    port = ports[0]
+    quantity = config.get("quantity")
+    unit = str(config.get("unit") or port.get("unit") or "").strip()
+    if config.get("quantity_mode") == "functional_unit":
+        parts = str(graph.get("functionalUnit") or "").split()
+        if len(parts) < 2:
+            return None
+        quantity, unit = parts[:2]
+    try:
+        amount, output = float(quantity), float(port["amount"])
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return None
+    if not (amount > 0 and output > 0 and math.isfinite(amount) and math.isfinite(output)):
+        return None
+    return str(node["id"]), port, amount, unit
+
+
+def _target_instance_factor(graph: dict, db: Session | None = None) -> tuple[str, str] | None:
+    """The scientific multiplier counts batches, regardless of the display unit."""
+    request = _target_request(graph)
+    if request is None:
+        return None
+    node_id, port, amount, unit = request
+    quantity = Decimal(str(amount))
+    if unit != port.get("unit"):
+        if db is None:
+            return None
+        maps = build_unit_reference_maps(db)
+        group = str(port.get("unitGroup") or "").strip()
+        source = _unit_factor(*maps, group, unit)
+        dest = _unit_factor(*maps, group, port.get("unit"))
+        if not source or not dest or min(source, dest) <= 0 or not math.isfinite(source) or not math.isfinite(dest):
+            return None
+        quantity = quantity * Decimal(str(source)) / Decimal(str(dest))
+    factor = quantity / Decimal(str(port["amount"]))
+    return node_id, format(factor.normalize(), "f")
+
+
+def _instance_factor_text(graph_json: dict, node_id: str) -> str:
+    metadata = graph_json.get("metadata")
+    factors = metadata.get("tidas_instance_factors") if isinstance(metadata, dict) else None
+    if not isinstance(factors, dict) or node_id not in factors:
+        return "1"
+    try:
+        factor = float(factors[node_id])
+    except (TypeError, ValueError, OverflowError):
+        return "1"
+    return format(Decimal(str(factor)).normalize(), "f") if math.isfinite(factor) else "1"
+
+
+def _build_tidas_xflow(graph: dict, instances: list[dict], reference_id: str,
+                       exchange_ids: dict[tuple[str, str, str], str], reference_ids: dict[str, str]) -> dict:
+    """Project the editable graph onto the XFlow process and exchange identities."""
+    metadata = graph.get("metadata") or {}
+    by_id = {str(n["id"]): n for n in graph.get("nodes", []) if isinstance(n, dict) and n.get("id")}
+    saved_positions = metadata.get("node_positions") or {}
+    positions = {}
+    for node_id, node in by_id.items():
+        point = saved_positions.get(node_id) or node.get("position")
+        if isinstance(point, dict) and all(isinstance(point.get(axis), (float, int)) for axis in ("x", "y")):
+            positions[node_id] = point
+    if len(positions) < len(by_id):
+        # Emitting (0, 0) for all missing positions stacks the nodes on
+        # re-import. The layout helper writes positions onto the node copies.
+        _apply_tidas_node_positions(
+            nodes=[dict(node) for node in by_id.values()],
+            xflow_edges=graph.get("exchanges") or [],
+            positions=positions,
+        )
+    nodes, edges = [], []
+    flows = {}
+    version = TIDAS_DEFAULT_DATASET_VERSION
+    request = _target_request(graph)
+    for instance in instances:
+        node_id = instance["node_id"]
+        node = by_id.get(node_id)
+        if not node:
+            continue
+        process = instance["process_uuid"]
+        position = positions.get(node_id) or node.get("position") or {}
+        target = instance["internal_id"] == reference_id
+        data = {"id": _tidas_uuid(process), "version": version, "index": instance["internal_id"],
+                "label": node.get("name") or process, "quantitativeReference": "1" if target else "0"}
+        ports = []
+        for bucket, bucket_direction in (("inputs", "Input"), ("outputs", "Output")):
+            for port in node.get(bucket) or []:
+                direction = ("Output" if node.get("node_kind") != "lci_dataset" and is_generated_carbon_release(port)
+                             else bucket_direction)
+                port_id = str(port.get("id") or "")
+                flow = port.get("flowUuid")
+                if not port_id or not flow:
+                    continue
+                exchange_id = exchange_ids.get((process, direction, port_id), port_id)
+                if process in reference_ids:
+                    reference = exchange_id == reference_ids[process]
+                else:
+                    reference = (flow == node.get("reference_product_flow_uuid")
+                                 and direction.lower() == (node.get("reference_product_direction") or "output"))
+                details = {
+                    "flowId": flow, "flowVersion": version,
+                    "exchangeInternalId": exchange_id,
+                    "textLang": _localized_items(port.get("name") or flow, port.get("flow_name_en") or flow),
+                    "amount": port.get("amount"), "unit": port.get("unit"), "unitGroup": port.get("unitGroup"),
+                    "quantitativeReference": reference,
+                    "productRole": "reference_product" if reference else "co_product" if port.get("isProduct") else "none",
+                }
+                port_metadata = port.get("metadata") or {}
+                amount_missing = port.get("amount_missing") is True or port_metadata.get("amount_missing") is True
+                if amount_missing:
+                    details.update(amount=None, amount_missing=True)
+                if port.get("allocationFactor") is not None:
+                    details["allocation"] = {"factor": port["allocationFactor"]}
+                if reference and target and not amount_missing and port.get("amount") is not None:
+                    if request and request[0] == node_id and request[1] is port:
+                        data.update(targetAmount=request[2], targetUnit=request[3])
+                    else:
+                        factor = _instance_factor_text(graph, node_id)
+                        data.update(targetAmount=float(port["amount"]) * float(factor), targetUnit=port.get("unit"))
+                ports.append({"id": port_id, "group": "group" + direction, "data": details})
+                flows[(node_id, direction, port_id)] = flow
+        nodes.append({"id": node_id, "x": position.get("x", 0), "y": position.get("y", 0),
+                      "data": data, "ports": {"items": ports}})
+    for edge in graph.get("exchanges") or []:
+        source, target = edge.get("fromNode"), edge.get("toNode")
+        out_id, in_id = _export_edge_port_ids(edge)
+        output = flows.get((source, "Output", out_id))
+        incoming = flows.get((target, "Input", in_id))
+        if not output or not incoming:
+            continue
+        edges.append({"id": edge.get("id"), "source": {"cell": source, "port": out_id},
+                      "target": {"cell": target, "port": in_id},
+                      "data": {"connection": {"outputExchange": {
+                          "@flowUUID": output, "@version": version,
+                          "downstreamProcess": {"@flowUUID": incoming, "@version": version},
+                      }}}})
+    return {"nodes": nodes, "edges": edges}
+
+
+def _with_legacy_functional_target(model: Model, graph: dict) -> dict:
+    """Recover a legacy functional unit only when it names one reference output."""
+    metadata = graph.get("metadata") or {}
+    preferences = metadata.get("project_preferences") or {}
+    if preferences.get("target_product") or metadata.get("tidas_instance_factors"):
+        return graph
+    functional_unit = str(graph.get("functionalUnit") or "").strip()
+    parts = functional_unit.split(maxsplit=2)
+    if len(parts) != 3 or (model.functional_unit and model.functional_unit.strip() != functional_unit):
+        return graph
+    text, unit, name = parts
+    if model.reference_product and model.reference_product.strip() != name:
+        return graph
+    try:
+        quantity = float(text)
+    except ValueError:
+        return graph
+    if not math.isfinite(quantity) or quantity <= 0:
+        return graph
+
+    matches = []
+    for node in graph.get("nodes") or []:
+        if not node.get("process_uuid") or node.get("reference_product_direction") == "input":
+            continue
+        outputs = [p for p in node.get("outputs") or [] if p.get("isProduct") and p.get("type") != "biosphere"]
+        ref = node.get("reference_product_flow_uuid")
+        if ref:
+            outputs = [p for p in outputs if p.get("flowUuid") == ref]
+        if len(outputs) == 1 and outputs[0].get("name") == name and outputs[0].get("unit") == unit:
+            matches.append((node, outputs[0]))
+    if len(matches) != 1:
+        return graph
+    node, port = matches[0]
+    if not port.get("flowUuid") or not port.get("amount") or port["amount"] <= 0:
+        return graph
+    target = {
+        "process_uuid": node["process_uuid"], "flow_uuid": port["flowUuid"],
+        "quantity_mode": "functional_unit", "lock_to_functional_unit": True, "quantity": quantity,
+    }
+    resolved = {**node, "reference_product_flow_uuid": port["flowUuid"], "reference_product_direction": "output"}
+    return {
+        **graph,
+        "nodes": [resolved if item is node else item for item in graph["nodes"]],
+        "metadata": {**metadata, "project_preferences": {**preferences, "target_product": target}},
+    }
+
+
 def _build_model_data(
-    db: Session, model: Model, graph_json: dict, report: ExportReport
+    db: Session, model: Model, graph_json: dict, report: ExportReport,
+    exchange_ids: dict[tuple[str, str, str], str] | None = None,
+    reference_ids: dict[str, str] | None = None,
 ) -> dict:
     """Build lifeCycleModelDataSet from Model and graph.
 
     Exports in TIDAS/ILCD format with Nebula extension fields:
     - lifeCycleModelDataSet: standard ILCD structure
-    - json_tg.xflow: Nebula graph extension
+    - json_tg.graph: editable Nebula graph extension
     - xflow_nodes/xflow_edges/process_instances: for _build_tidas_graph_from_model_record
     """
+    graph_json = _with_legacy_functional_target(model, graph_json)
     # Extract process refs from graph
     _, process_uuids = _extract_graph_data(graph_json)
 
@@ -1694,13 +2078,21 @@ def _build_model_data(
     )
     reference_product = _derive_model_reference_product(model, graph_json)
     functional_unit = _derive_model_functional_unit(model, graph_json)
+    reference_id = _lifecycle_reference_instance_id(graph_json, process_instances, reference_product)
     process_instance_items = []
-    connections_by_instance = _build_lifecycle_process_connections(graph_json, process_instances)
+    target_factor = _target_instance_factor(graph_json, db)
+    if target_factor:
+        reference_id = next((row["internal_id"] for row in process_instances
+                             if row["node_id"] == target_factor[0]), reference_id)
+    connections_by_instance = _build_lifecycle_process_connections(graph_json, process_instances, exchange_ids)
     for instance in process_instances:
         process_uuid = instance["process_uuid"]
         item = {
             "@dataSetInternalID": instance["internal_id"],
-            "@multiplicationFactor": "1",
+            "@multiplicationFactor": (
+                target_factor[1] if target_factor and target_factor[0] == instance["node_id"]
+                else _instance_factor_text(graph_json, instance["node_id"])
+            ),
             "referenceToProcess": _reference_to_process(process_uuid, process_uuid),
         }
         if instance["internal_id"] in connections_by_instance:
@@ -1728,7 +2120,7 @@ def _build_model_data(
                     model.description or TIDAS_GENERATED_COMMENT,
                 ),
                 "json_tg": {
-                    "xflow": graph_json,
+                    "graph": graph_json,
                     "project_metadata": {
                         "reference_product": reference_product,
                         "functional_unit": functional_unit,
@@ -1739,7 +2131,8 @@ def _build_model_data(
                 },
             },
             "quantitativeReference": {
-                "referenceToReferenceProcess": process_instances[0]["internal_id"] if process_instances else "0",
+                # TIDAS uses an integer here but string IDs on instances and canvas cells.
+                "referenceToReferenceProcess": int(reference_id),
             },
             "technology": {
                 "processes": {
@@ -1775,8 +2168,15 @@ def _build_model_data(
         "xflow_nodes": xflow_nodes,
         "xflow_edges": xflow_edges,
         "process_instances": process_instances,
-        # Legacy flat json_tg.xflow for compatibility
-        "json_tg": {"xflow": graph_json},
+        # TIDAS importers expect submodels and canvas cells under xflow.
+        "json_tg": {
+            "graph": graph_json,
+            "xflow": _build_tidas_xflow(
+                graph_json, process_instances, reference_id,
+                exchange_ids or {}, reference_ids or {},
+            ),
+            "submodels": [],
+        },
     }
 
     # Check for missing TianGong fields (warnings only)
@@ -1897,13 +2297,29 @@ def _edge_endpoint(edge: dict, *keys: str) -> str | None:
     return None
 
 
+def _export_edge_port_ids(edge: dict) -> tuple[str, str]:
+    # Explicit IDs such as OUTPUT:flow are already port IDs, not UI handles.
+    return (
+        _edge_endpoint(edge, "source_port_id", "sourcePortId") or _resolve_edge_port_id(edge.get("sourceHandle"), "out"),
+        _edge_endpoint(edge, "target_port_id", "targetPortId") or _resolve_edge_port_id(edge.get("targetHandle"), "in"),
+    )
+
+
 def _build_lifecycle_process_connections(
     graph_json: dict,
     process_instances: list[dict],
+    exchange_ids: dict[tuple[str, str, str], str] | None = None,
 ) -> dict[str, dict]:
     """Build standard processInstance connection blocks from graph edges."""
+    flow_by_port = {
+        (str(node.get("id") or ""), bucket, str(port.get("id") or "")): str(port["flowUuid"])
+        for node in graph_json.get("nodes", []) if isinstance(node, dict)
+        for bucket in ("inputs", "outputs")
+        for port in node.get(bucket, []) or [] if isinstance(port, dict) and port.get("id") and port.get("flowUuid")
+    }
     node_to_internal: dict[str, str] = {}
     process_to_internal: dict[str, str] = {}
+    process_by_internal: dict[str, str] = {}
     for instance in process_instances:
         internal_id = instance["internal_id"]
         node_id = instance.get("node_id")
@@ -1912,43 +2328,91 @@ def _build_lifecycle_process_connections(
             node_to_internal[str(node_id)] = internal_id
         if process_uuid:
             process_to_internal[str(process_uuid)] = internal_id
+            process_by_internal[internal_id] = str(process_uuid)
 
-    grouped: dict[str, dict[str, list[dict]]] = {}
+    exchange_ids = exchange_ids or {}
+    grouped: dict[str, dict[tuple[str, str], list[dict]]] = {}
     for edge in graph_json.get("exchanges", []) or []:
         if not isinstance(edge, dict):
             continue
         from_ref = _edge_endpoint(edge, "fromNode", "sourceNodeId", "sourceNode", "from")
         to_ref = _edge_endpoint(edge, "toNode", "targetNodeId", "targetNode", "to")
-        flow_uuid = str(edge.get("flowUuid") or "").strip()
         if not from_ref or not to_ref:
             continue
 
         from_internal = node_to_internal.get(from_ref) or process_to_internal.get(from_ref)
         to_internal = node_to_internal.get(to_ref) or process_to_internal.get(to_ref)
+        source_port, target_port = _export_edge_port_ids(edge)
+        flow_uuid = flow_by_port.get((from_ref, "outputs", source_port)) or _edge_endpoint(edge, "flowUuid", "flow_uuid")
         if from_internal is None or to_internal is None or from_internal == to_internal or not flow_uuid:
             continue
 
+        target_flow = flow_by_port.get((to_ref, "inputs", target_port)) or _edge_endpoint(
+            edge, "consumer_flow_uuid", "consumerFlowUuid", "targetFlowUuid", "targetFlowUUID",
+        )
         downstream = {
             "@id": to_internal,
-            "@flowUUID": str(edge.get("targetFlowUuid") or edge.get("targetFlowUUID") or flow_uuid),
+            "@flowUUID": target_flow or flow_uuid,
+            "@version": TIDAS_DEFAULT_DATASET_VERSION,
         }
+        source_exchange = exchange_ids.get((process_by_internal.get(from_internal, ""), "Output", source_port), "")
+        target_exchange = exchange_ids.get((process_by_internal.get(to_internal, ""), "Input", target_port))
+        if target_exchange is not None:
+            downstream["@exchangeID"] = target_exchange
         target_location = edge.get("targetLocation") or edge.get("location")
         if target_location:
             downstream["@location"] = str(target_location)
-        grouped.setdefault(from_internal, {}).setdefault(flow_uuid, []).append(downstream)
+        grouped.setdefault(from_internal, {}).setdefault((flow_uuid, source_exchange), []).append(downstream)
 
     connections_by_source: dict[str, dict] = {}
     for internal_id, flows in grouped.items():
         output_exchanges: list[dict] = []
-        for flow_uuid, downstreams in sorted(flows.items()):
-            output_exchanges.append({
+        for (flow_uuid, source_exchange), downstreams in sorted(flows.items()):
+            output = {
                 "@flowUUID": flow_uuid,
+                "@version": TIDAS_DEFAULT_DATASET_VERSION,
                 "downstreamProcess": downstreams[0] if len(downstreams) == 1 else downstreams,
-            })
+            }
+            if source_exchange:
+                output["@id"] = source_exchange
+            output_exchanges.append(output)
         connections_by_source[internal_id] = {
             "outputExchange": output_exchanges[0] if len(output_exchanges) == 1 else output_exchanges
         }
     return connections_by_source
+
+
+def _with_bundled_inventory(db: Session, graph: dict, mode: str) -> dict:
+    """Expand Tiangong inventory in the export copy using the solver's scaling."""
+    if mode != TIDAS_BUNDLE_MODE_SELF_CONTAINED:
+        return graph
+    ids = {n.get("process_uuid") for n in graph.get("nodes", []) if n.get("node_kind") == "lci_dataset"}
+    if not ids:
+        return graph
+    versions = {uuid: version for uuid, source, version in db.query(
+        LciProcessVector.process_uuid, LciProcessVector.source, LciProcessVector.source_package_version,
+    ).filter(LciProcessVector.process_uuid.in_(ids)) if str(source or "").strip().casefold() == "tiangong"}
+    if not versions:
+        return graph
+    selected = [n for n in graph["nodes"] if n.get("node_kind") == "lci_dataset"
+                and n.get("process_uuid") in versions]
+    subset = HybridGraph.model_validate({**graph, "nodes": selected, "exchanges": []})
+    expanded = expand_lci_vectors_into_graph(db, subset)
+    if not expanded.expanded_process_count:
+        return graph
+    by_id = {n.id: n for n in expanded.graph.nodes}
+    metadata = dict(graph.get("metadata") or {})
+    revisions = dict(metadata.get("tidas_inventory_revisions") or {})
+    nodes = []
+    for node in graph["nodes"]:
+        copy = by_id.get(node.get("id"))
+        if copy is not None:
+            node = {**node, **{side: [p.model_dump(mode="json", by_alias=True) for p in getattr(copy, side)]
+                               for side in ("inputs", "outputs")}}
+            revisions.setdefault(copy.id, {"source": "tiangong", "version": versions[copy.process_uuid]})
+        nodes.append(node)
+    metadata["tidas_inventory_revisions"] = revisions
+    return {**graph, "nodes": nodes, "metadata": metadata}
 
 
 def build_tidas_readiness(
@@ -2031,6 +2495,15 @@ def build_tidas_readiness(
         })
         return _readiness_result(blocking, warnings, info, model, mode)
 
+    if (source_graph_json.get("metadata") or {}).get("lci_vector_revisions") and linked_inventory_changed(
+        db, HybridGraph.model_validate(source_graph_json)
+    ):
+        blocking.append({
+            "code": "MODEL_INVENTORY_REVISION_CHANGED",
+            "message": "背景清单与保存版本不一致，请恢复原清单或另存新版本后导出。",
+        })
+        return _readiness_result(blocking, warnings, info, model, mode)
+
     # ── PTS node check ─────────────────────────────────────────────────
     pts_nodes = _find_pts_nodes(source_graph_json)
     if pts_nodes:
@@ -2071,6 +2544,11 @@ def build_tidas_readiness(
         })
         return _readiness_result(blocking, warnings, info, model, mode)
 
+    try:
+        source_graph_json = _with_bundled_inventory(db, source_graph_json, mode)
+    except InventoryIntegrityError as exc:
+        blocking.append({"code": exc.code, "message": str(exc), "details": exc.details})
+        return _readiness_result(blocking, warnings, info, model, mode)
     shadow_view = build_ef_shadow_export_view(db, source_graph_json)
     conversion_summary = shadow_view.summary()
     if shadow_view.blocking:
@@ -2113,6 +2591,35 @@ def build_tidas_readiness(
         blocking.extend(bundle_plan.blocking)
     warnings.extend(bundle_plan.warnings)
 
+    # A bundled background process needs local inventory. A referenced-only
+    # dataset can be resolved by the receiving catalog instead.
+    vector_backed_nodes = {
+        process_uuid: str(node.get("id") or "")
+        for node in graph_json.get("nodes", []) if isinstance(node, dict)
+        and node.get("node_kind") == "lci_dataset"
+        and (process_uuid := str(node.get("process_uuid") or "").strip()) in bundle_plan.included_process_uuids
+        and _is_vector_backed_process_uuid(process_uuid)
+        and not any(
+            isinstance(port, dict) and port.get("type") == "biosphere"
+            for bucket in ("inputs", "outputs", "emissions") for port in node.get(bucket, []) or []
+        )
+    }
+    if vector_backed_nodes:
+        inventory_ids = {
+            process_uuid for (process_uuid,) in db.query(LciProcessVector.process_uuid)
+            .filter(LciProcessVector.process_uuid.in_(list(vector_backed_nodes))).all()
+        }
+        missing_inventory = sorted(vector_backed_nodes.keys() - inventory_ids)
+        if missing_inventory:
+            blocking.append({
+                "code": "LCI_BACKGROUND_VECTOR_MISSING",
+                "message": f"Background inventory must be imported before bundling: {', '.join(missing_inventory)}.",
+                "details": {
+                    "process_uuids": missing_inventory,
+                    "node_ids": [vector_backed_nodes[process_uuid] for process_uuid in missing_inventory],
+                },
+            })
+
     # ── Process validation ─────────────────────────────────────────────
     missing_processes: list[str] = []
     for process_uuid in process_uuids:
@@ -2152,6 +2659,12 @@ def build_tidas_readiness(
     for inf in policy_result.info:
         info.append(inf)
 
+    if _target_request(graph_json) and _target_instance_factor(graph_json, db) is None:
+        blocking.append({
+            "code": "target_unit_conversion_unavailable",
+            "message": "Cannot convert the requested quantity to the reference product unit.",
+        })
+
     # ── Dry-run build to collect structural warnings ───────────────────
     flow_type_map = _build_flow_type_map(db, flow_uuids)
     export_report = ExportReport()
@@ -2167,6 +2680,7 @@ def build_tidas_readiness(
             model,
             flow_type_map,
             shadow_view.process_exchanges,
+            unit_conversion_blocking=blocking,
         )
     _build_model_data(db, model, graph_json, export_report)
 
@@ -2448,6 +2962,10 @@ def export_bundle(
     source_graph_json = model_version.hybrid_graph_json
     if not source_graph_json:
         raise ExportError(f"Empty graph for project {project_id}")
+    try:
+        source_graph_json = _with_bundled_inventory(db, source_graph_json, mode)
+    except InventoryIntegrityError as exc:
+        raise ExportError(str(exc)) from exc
     shadow_view = build_ef_shadow_export_view(db, source_graph_json)
     if shadow_view.blocking:
         raise ExportError(shadow_view.blocking[0]["message"])
@@ -2492,10 +3010,13 @@ def export_bundle(
         dataset_version = TIDAS_DEFAULT_DATASET_VERSION
 
         # Build and write flow data as one dataset file per flow.
+        snapshots = bundle_flow_snapshots(db, graph_json) if mode == TIDAS_BUNDLE_MODE_SELF_CONTAINED else {}
         flow_uuid_list: list[str] = []
         for flow_uuid in sorted(bundle_plan.included_flow_uuids):
             flow_data = _build_flow_data(db, flow_uuid, report)
             if flow_data:
+                if flow_uuid in snapshots:
+                    flow_data["json_tg_flow_versions"] = snapshots[flow_uuid]
                 flow_uuid_list.append(flow_uuid)
                 flow_record = db.get(FlowRecord, flow_uuid)
                 if flow_record is not None and mode == TIDAS_BUNDLE_MODE_SELF_CONTAINED:
@@ -2516,6 +3037,8 @@ def export_bundle(
 
         # Build and write process data as one dataset file per process.
         process_uuid_list: list[str] = []
+        exchange_ids: dict[tuple[str, str, str], str] = {}
+        reference_ids: dict[str, str] = {}
         for process_uuid in sorted(bundle_plan.included_process_uuids):
             process_data = _build_process_data(
                 db,
@@ -2528,13 +3051,25 @@ def export_bundle(
             )
             if process_data:
                 process_uuid_list.append(process_uuid)
+                reference_ids[process_uuid] = process_data["json_tg"]["reference_flow_internal_id"]
+                exchange_block = process_data["processDataSet"].get("exchanges")
+                rows = exchange_block.get("exchange", []) if isinstance(exchange_block, dict) else []
+                if isinstance(rows, dict):
+                    rows = [rows]
+                for row in rows or []:
+                    if not isinstance(row, dict) or not isinstance(row.get("json_tg"), dict):
+                        continue
+                    port_id = row["json_tg"].get("originalInternalId")
+                    exchange_id = row.get("@dataSetInternalID")
+                    if port_id is not None and exchange_id is not None:
+                        exchange_ids[(process_uuid, str(row.get("exchangeDirection")), str(port_id))] = str(exchange_id)
                 zf.writestr(
                     f"processes/{_tidas_uuid(process_uuid)}_{dataset_version}.json",
                     json.dumps(process_data, ensure_ascii=False, indent=2),
                 )
 
         # Build and write model data
-        model_data = _build_model_data(db, model, graph_json, report)
+        model_data = _build_model_data(db, model, graph_json, report, exchange_ids, reference_ids)
         zf.writestr(
             f"lifecyclemodels/{project_id}_{dataset_version}.json",
             json.dumps(model_data, ensure_ascii=False, indent=2),

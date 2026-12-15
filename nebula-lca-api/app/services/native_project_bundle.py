@@ -132,7 +132,22 @@ def export_project_bundle(db: Session, project_id: str) -> tuple[bytes, dict[str
     versions = db.query(ModelVersion).filter(ModelVersion.model_id == project_id).order_by(ModelVersion.version).all()
     version_ids = [item.id for item in versions]
     graphs = [item.hybrid_graph_json for item in versions]
-    runs = db.query(RunJob).filter(RunJob.model_version_id.in_(version_ids)).order_by(RunJob.created_at).all() if version_ids else []
+    # Older desktop runs persisted the editor locator instead of the version UUID.
+    # Repair only the exported copy, leaving the local history unchanged.
+    aliases = {f"{project_id}:{version.version}": version.id for version in versions}
+    runs = []
+    if version_ids:
+        jobs = db.query(RunJob).filter(RunJob.model_version_id.in_([*version_ids, *aliases]))
+        for job in jobs.order_by(RunJob.created_at):
+            row = _row(job)
+            request = row.get("request_json")
+            if job.model_version_id in aliases:
+                if isinstance(request, dict) and request.get("project_id") not in (None, "", project_id):
+                    continue
+                row["model_version_id"] = aliases[job.model_version_id]
+                if isinstance(request, dict):
+                    row["request_json"] = {**request, "model_version_id": row["model_version_id"]}
+            runs.append(row)
     pts_definitions = db.query(PtsDefinition).filter(PtsDefinition.project_id == project_id).all()
     pts_resources = db.query(PtsResource).filter(PtsResource.project_id == project_id).all()
     pts_artifacts = db.query(PtsCompileArtifact).filter(PtsCompileArtifact.project_id == project_id).all()
@@ -172,7 +187,7 @@ def export_project_bundle(db: Session, project_id: str) -> tuple[bytes, dict[str
     files: dict[str, Any] = {
         "project.json": _row(project),
         "versions.json": [_row(item) for item in versions],
-        "runs.json": [_row(item) for item in runs],
+        "runs.json": runs,
         "catalog/flows.json": [_row(item) for item in bundled_flows],
         "catalog/flow_versions.json": [_row(item) for item in bundled_versions],
         "catalog/unit_groups.json": [_row(item) for item in unit_groups],
@@ -365,6 +380,9 @@ def import_project_bundle(db: Session, data: bytes, *, conflict_policy: str = "r
             transformed = _replace_exact(row, replacements)
             transformed["id"] = str(uuid.uuid4()) if db.query(RunJob).filter(RunJob.id == row.get("id")).first() else row.get("id")
             transformed["model_version_id"] = version_id_map.get(str(row.get("model_version_id")), row.get("model_version_id"))
+            request = transformed.get("request_json")
+            if row.get("model_version_id") and isinstance(request, dict) and request.get("model_version_id") == row["model_version_id"]:
+                request["model_version_id"] = transformed["model_version_id"]
             db.add(RunJob(**_model_kwargs(RunJob, transformed)))
             run_count += 1
 

@@ -93,6 +93,21 @@ def _make_simple_graph_node(process_uuid, name, position=None):
     return node
 
 
+@pytest.mark.parametrize("mode", ["locked", "editable_clone"])
+def test_imported_process_keeps_source_and_edit_mode(client, project, mode):
+    source = str(uuid.uuid4())
+    instance = str(uuid.uuid4())
+    node = _make_simple_graph_node(instance, "Imported process")
+    node.update(source_process_uuid=source, import_mode=mode)
+    graph = {"functionalUnit": "1 item", "nodes": [node], "exchanges": [], "metadata": {}}
+    response = client.post(f"/api/projects/{project}/versions", json={"graph": graph})
+    assert response.status_code == 200, response.text
+    loaded = client.get(f"/api/projects/{project}/latest").json()["graph"]["nodes"][0]
+    assert loaded["process_uuid"] == instance
+    assert loaded["source_process_uuid"] == source
+    assert loaded["import_mode"] == mode
+
+
 def _make_graph(process_uuid, name, extra_nodes=None, metadata=None):
     return HybridGraph(
         functionalUnit=name,
@@ -169,6 +184,24 @@ def _make_pts_node(pts_uuid, name):
     }
 
 
+def test_unpublished_pts_is_editable_but_not_ready_to_run(client, project):
+    pts_uuid = str(uuid.uuid4())
+    shell = _make_pts_node(pts_uuid, "Draft")
+    draft = {"functionalUnit": "1 item", "nodes": [], "exchanges": [], "metadata": {}}
+    created = client.put(f"/api/pts/{pts_uuid}", json={
+        "project_id": project, "pts_node_id": shell["id"], "name": shell["name"],
+        "pts_graph": draft, "shell_node": shell,
+    })
+    assert created.status_code == 200, created.text
+    response = client.post(f"/api/projects/{project}/versions", json={"graph": {**draft, "nodes": [shell]}})
+    assert response.status_code == 200, response.text
+    loaded = client.get(f"/api/projects/{project}/latest").json()
+    assert loaded["project_integrity"]["ok"] is True
+    assert loaded["pts_validation"]["ok"] is False
+    assert loaded["pts_validation"]["items"][0]["reason"] == "pts_resource_unpublished"
+    assert client.post(f"/api/projects/{project}/versions", json={"graph": loaded["graph"]}).status_code == 200
+
+
 def _make_pts_internal_canvas():
     """Create a PTS internal canvas with real internal nodes."""
     return {
@@ -206,6 +239,20 @@ def _make_pts_internal_canvas():
 
 
 class TestSlimUnit:
+
+    def test_tidas_reference_label_tracks_selected_product_without_losing_aliases(self):
+        for label, expected in [("A", "B"), ("", "B"), ("B", "B"), ("自定义名称", "自定义名称")]:
+            node = {
+                "reference_product_flow_uuid": "flow-b", "reference_product": label,
+                "outputs": [
+                    {"flowUuid": "flow-a", "name": "A", "allocationFactor": 0.25},
+                    {"flowUuid": "flow-b", "name": "B", "allocationFactor": 0.75},
+                ],
+            }
+            graph = {"nodes": [node]}
+            repair_tidas_product_flags(graph)
+            assert node["reference_product"] == expected
+            assert repair_tidas_product_flags(graph) == []
 
     def test_tidas_product_flags_follow_quantitative_reference_and_explicit_allocation(self):
         graph = {

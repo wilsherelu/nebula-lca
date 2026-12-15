@@ -68,6 +68,18 @@ export type LcaGraphPayload = {
     reference_product_direction?: "input" | "output";
     inputs: FlowPort[];
     outputs: FlowPort[];
+    emissions?: FlowPort[];
   }>;
   exchanges: LcaExchange[];
 };
+
+// Older payloads can store elementary ports separately. Mirror HybridNode's
+// direction split without changing the source graph or merging distinct exchanges.
+export function portsForDirection(
+  node: { inputs?: FlowPort[]; outputs?: FlowPort[]; emissions?: FlowPort[] },
+  direction: "input" | "output",
+): FlowPort[] {
+  const ports = (direction === "input" ? node.inputs : node.outputs) ?? [];
+  if (!node.emissions?.length) return ports;
+  return ports.concat(node.emissions.filter(port => port.direction === direction));
+}

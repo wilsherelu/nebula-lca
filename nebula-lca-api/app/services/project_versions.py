@@ -569,6 +569,7 @@ def _sync_project_latest_version_flow_names(
 
 def _build_project_integrity_summary(
     *,
+    graph: HybridGraph,
     pts_validation: Any,
     flow_name_sync_needed: bool,
     outdated_flow_refs_count: int,
@@ -585,7 +586,23 @@ def _build_project_integrity_summary(
     from ..schemas import ProjectIntegrityIssue, ProjectIntegritySummary
 
     issues: list[ProjectIntegrityIssue] = []  # type: ignore[assignment]
+    # A new, unpublished module can be edited and saved. Keep it in
+    # pts_validation for run readiness, without treating it as a broken binding.
+    unbound_modules = {
+        node.id for node in graph.nodes
+        if node.node_kind == "pts_module"
+        and node.pts_published_version is None
+        and not node.pts_published_artifact_id
+    }
     for item in pts_validation.items:
+        if (
+            item.node_id in unbound_modules
+            and item.reason == "pts_resource_unpublished"
+            and item.has_resource
+            and item.latest_published_version is None
+            and item.active_published_version is None
+        ):
+            continue
         issues.append(
             ProjectIntegrityIssue(
                 kind="pts_publication",

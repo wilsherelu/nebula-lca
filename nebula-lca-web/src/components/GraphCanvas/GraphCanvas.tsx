@@ -2,7 +2,6 @@ import { getApiBase } from "../../apiBase";
 import {
   type Edge,
   type Node,
-  ReactFlowProvider,
   type Connection,
   type NodeChange,
   type Viewport,
@@ -14,7 +13,8 @@ import { LcaExchangeEdge } from "./LcaExchangeEdge";
 import { LcaProcessNode } from "./LcaProcessNode";
 import { EditableGraphSurface } from "../SharedGraph/EditableGraphSurface";
 import type { LcaEdgeData } from "../../model/exchange";
-import type { LcaNodeData } from "../../model/node";
+import type { FlowPort, LcaNodeData } from "../../model/node";
+import { CanvasTools } from "./CanvasTools";
 import { useLcaGraphStore } from "../../store/lcaGraphStore";
 
 const API_BASE = getApiBase();
@@ -56,7 +56,7 @@ const edgeTypes = {
   lcaExchange: LcaExchangeEdge,
 };
 
-function GraphCanvasInner(props: {
+export function GraphCanvas(props: {
   onBeforeAutoConnect?: () => Promise<void> | void;
   onRequestUnpackPts?: (nodeId: string) => Promise<void> | void;
   onOpenProjectTarget?: () => void;
@@ -64,6 +64,7 @@ function GraphCanvasInner(props: {
 }) {
   const [interactionMode, setInteractionMode] = useState<"cursor" | "hand">("hand");
   const [isConnecting, setIsConnecting] = useState(false);
+  const [backgroundHidden, setBackgroundHidden] = useState(false);
   const [hoverDropNodeId, setHoverDropNodeId] = useState<string | undefined>(undefined);
   const wrapperRef = useRef<HTMLDivElement>(null);
   const pendingNodeChangesRef = useRef<NodeChange<Node<LcaNodeData>>[]>([]);
@@ -90,18 +91,16 @@ function GraphCanvasInner(props: {
     activeCanvasKind,
     selection,
     addBlankNodeAt,
+    createAndLinkOutputTarget,
+    createAndLinkInputSource,
+    addCanvasFlow,
+    setConnectionHint,
     openUnitProcessImportDialog,
     autoConnectByUuid,
     pendingAutoConnect,
     consumePendingAutoConnect,
     viewport,
     setViewport,
-    autoPopupEnabled,
-    setAutoPopupEnabled,
-    flowAnimationEnabled,
-    setFlowAnimationEnabled,
-    unitAutoScaleEnabled,
-    setUnitAutoScaleEnabled,
     isNodeDragging,
     setNodeDragging,
     setDraggingSubgraph,
@@ -258,23 +257,79 @@ function GraphCanvasInner(props: {
     });
   }, [hoverDropNodeId, isConnecting, nodes, edges]);
 
-  const onDrop = useCallback(
-    (event: React.DragEvent<HTMLDivElement>) => {
-      event.preventDefault();
-      const kind = event.dataTransfer.getData("application/lca-node-kind");
-      if (!kind || !wrapperRef.current) {
+  const getInsertPosition = () => {
+    const rect = wrapperRef.current!.getBoundingClientRect();
+    const center = rf.screenToFlowPosition({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 });
+    // Repeated clicks should leave each process accessible in the current viewport.
+    const offsets = [0, 210, -210, 420, -420];
+    for (const dy of [0, 170, -170]) {
+      for (const dx of offsets) {
+        if ((Math.abs(dx) + 91) * rf.getZoom() > rect.width / 2 ||
+            (Math.abs(dy) + 95) * rf.getZoom() > rect.height / 2) continue;
+        const point = { x: center.x - 91 + dx, y: center.y - 60 + dy };
+        if (!nodes.some(n => !n.hidden && n.position.x < point.x + 194 && n.position.y < point.y + 160 &&
+          n.position.x + (n.measured?.width ?? 182) + 12 > point.x &&
+          n.position.y + (n.measured?.height ?? 145) + 12 > point.y)) return point;
+      }
+    }
+    const offset = (nodes.length % 5) * 22;
+    return { x: center.x - 91 + offset, y: center.y - 60 + offset };
+  };
+
+  const onDrop = (event: React.DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    const element = event.target instanceof Element ? event.target : null;
+    if (!element?.closest(".react-flow")) return;
+    const position = rf.screenToFlowPosition({ x: event.clientX, y: event.clientY });
+    const transfer = event.dataTransfer;
+    const payload = transfer.getData("application/lca-intermediate-flow");
+    if (payload) {
+      let port: FlowPort;
+      try {
+        port = JSON.parse(payload);
+      } catch {
         return;
       }
-      const position = rf.screenToFlowPosition({
-        x: event.clientX,
-        y: event.clientY,
-      });
-      if (kind === "unit_process" || kind === "market_process" || kind === "pts_module" || kind === "lci_dataset") {
-        addBlankNodeAt(kind, position);
+      if (port?.type !== "technosphere" || typeof port.flowUuid !== "string" ||
+          typeof port.unit !== "string" || typeof port.name !== "string" || !port.flowUuid.trim()) return;
+      const nodeElement = element.closest<HTMLElement>(".react-flow__node");
+      const nodeId = nodeElement?.dataset.id;
+      const zone = element.closest<HTMLElement>("[data-port-drop-direction]")?.dataset.portDropDirection;
+      const rect = nodeElement?.getBoundingClientRect();
+      const direction = zone === "input" || zone === "output" ? zone :
+        rect && event.clientY >= rect.top + rect.height / 2 ? "output" : "input";
+      if (!addCanvasFlow(port, position, nodeId ? { nodeId, direction } : undefined)) {
+        setConnectionHint(uiLanguage === "zh" ? "请将中间流拖到可编辑的过程或空白处。" : "Drop on an editable process or the blank canvas.");
       }
-    },
-    [addBlankNodeAt, rf],
-  );
+      return;
+    }
+    if (transfer.getData("application/x-node-type") === "manual_process" ||
+        transfer.getData("application/lca-node-kind") === "unit_process") {
+      closeInspector();
+      addBlankNodeAt("unit_process", position);
+    }
+  };
+
+  const displayNodes = useMemo(() => {
+    if (!backgroundHidden) return nodes;
+    // Hide only the bound input row. The model, provider and solver links stay intact.
+    const providers = new Set(nodes.filter(n => n.hidden).map(n => n.id));
+    const boundInputs = new Map<string, Set<string>>();
+    for (const edge of edges) {
+      if (!providers.has(edge.source)) continue;
+      const port = graphRelations.targetPortByEdgeId.get(edge.id);
+      if (!port) continue;
+      const ids = boundInputs.get(edge.target) ?? new Set<string>();
+      ids.add(port.id);
+      boundInputs.set(edge.target, ids);
+    }
+    return nodes.map(node => {
+      const ids = boundInputs.get(node.id);
+      if (!ids) return node;
+      const inputs = node.data.inputs.map(port => ids.has(port.id) ? { ...port, showOnNode: false } : port);
+      return { ...node, data: { ...node.data, inputs } };
+    });
+  }, [backgroundHidden, nodes, edges, graphRelations]);
 
   useEffect(() => {
     // Apply persisted viewport only when a whole graph/canvas load cycle happens.
@@ -493,6 +548,32 @@ function GraphCanvasInner(props: {
     return () => window.cancelAnimationFrame(frame);
   }, [consumeDeferredBalanceEdge, deferredBalanceEdgeId, mountedEdges, openFlowBalanceDialogForEdge]);
 
+  const menuRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const element = menuRef.current;
+    if (!menu || !element) return;
+    const alignMenu = () => {
+      element.style.left = Math.max(4, Math.min(menu.x, window.innerWidth - element.offsetWidth - 4)) + "px";
+      element.style.top = Math.max(4, Math.min(menu.y, window.innerHeight - element.offsetHeight - 4)) + "px";
+    };
+    const dismissOutside = (event: PointerEvent) => {
+      if (!element.contains(event.target as globalThis.Node)) setMenu(null);
+    };
+    const dismissEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMenu(null);
+    };
+    alignMenu();
+    window.addEventListener("resize", alignMenu);
+    document.addEventListener("pointerdown", dismissOutside, true);
+    document.addEventListener("keydown", dismissEscape);
+    return () => {
+      window.removeEventListener("resize", alignMenu);
+      document.removeEventListener("pointerdown", dismissOutside, true);
+      document.removeEventListener("keydown", dismissEscape);
+    };
+  }, [menu]);
+
+  const menuNode = menu?.kind === "node" ? nodes.find(n => n.id === menu.nodeId) : undefined;
   const selectionNodes = useMemo(
     () => nodes.filter((node) => selection.nodeIds.includes(node.id)),
     [nodes, selection.nodeIds],
@@ -526,6 +607,7 @@ function GraphCanvasInner(props: {
       onDragOver={(event) => event.preventDefault()}
       onContextMenu={(event) => {
         event.preventDefault();
+        if (event.target instanceof Element && event.target.closest(".canvas-tools, .context-menu")) return;
         const targetNodeId = resolveNodeIdFromElement(event.target);
         if (targetNodeId) {
           const isInCurrentSelection = selection.nodeIds.includes(targetNodeId);
@@ -556,7 +638,7 @@ function GraphCanvasInner(props: {
       }}
     >
       <EditableGraphSurface<Node<LcaNodeData>, Edge<LcaEdgeData>>
-        nodes={nodes}
+        nodes={displayNodes}
         edges={mountedEdges}
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
@@ -569,6 +651,12 @@ function GraphCanvasInner(props: {
         onConnect={onConnect}
         onNodesChange={bufferedOnNodesChange}
         onEdgesChange={onEdgesChange}
+        onBeforeDelete={async ({ nodes: removedNodes, edges: removedEdges }) => {
+          // React Flow normally removes edges and nodes in separate callbacks.
+          // Keep deletion and restoration of a connected selection atomic.
+          useLcaGraphStore.getState().deleteElements(removedNodes.map(n => n.id), removedEdges.map(e => e.id));
+          return false;
+        }}
         onNodeDragStart={(_, node) => {
           setNodeDragging(true);
           setDraggingSubgraph([node.id]);
@@ -646,13 +734,25 @@ function GraphCanvasInner(props: {
 
           const sourceNodeId = finalState?.fromNode?.id ?? connectingRef.current?.nodeId;
           const sourceHandle = finalState?.fromHandle?.id ?? connectingRef.current?.handleId ?? null;
-          const targetNodeId = resolveNodeIdFromEvent(event);
-          const targetHandle = resolveHandleIdFromElement(event.target);
+          const pointer = "changedTouches" in event ? event.changedTouches[0] : event;
+          const dropElement = pointer ? document.elementFromPoint(pointer.clientX, pointer.clientY) : null;
+          const targetNodeId = resolveNodeIdFromElement(dropElement);
+          const targetHandle = resolveHandleIdFromElement(dropElement);
 
           connectingRef.current = null;
           setIsConnecting(false);
           setHoverDropNodeId(undefined);
-          if (!sourceNodeId || !targetNodeId || sourceNodeId === targetNodeId) {
+          if (!sourceNodeId || sourceNodeId === targetNodeId) {
+            return;
+          }
+          if (!targetNodeId) {
+            if (pointer && sourceHandle && dropElement?.classList.contains("react-flow__pane") && wrapperRef.current?.contains(dropElement)) {
+              const position = rf.screenToFlowPosition({ x: pointer.clientX, y: pointer.clientY });
+              const output = sourceHandle.match(/^(?:out[lr]?:|output_)(.+)$/)?.[1];
+              const input = sourceHandle.match(/^(?:in[lr]?:|input_)(.+)$/)?.[1];
+              if (output) createAndLinkOutputTarget(sourceNodeId, output, "unit_process", position);
+              if (input) createAndLinkInputSource(sourceNodeId, input, position);
+            }
             return;
           }
 
@@ -693,109 +793,18 @@ function GraphCanvasInner(props: {
           }, VIEWPORT_DEGRADE_RESTORE_DELAY_MS);
         }}
       />
-      <div className="canvas-mode-switch" role="group" aria-label="canvas-interaction-mode">
-        <div className="canvas-mode-switch-group">
-          <button
-            type="button"
-            className={interactionMode === "hand" ? "active" : ""}
-            onClick={() => setInteractionMode("hand")}
-            title={uiLanguage === "zh" ? "拖手模式：平移画布视角" : "Hand mode: pan canvas"}
-          >
-            {uiLanguage === "zh" ? "拖手" : "Hand"}
-          </button>
-          <button
-            type="button"
-            className={interactionMode === "cursor" ? "active" : ""}
-            onClick={() => setInteractionMode("cursor")}
-            title={uiLanguage === "zh" ? "光标模式：框选/多选" : "Cursor mode: multi-select"}
-          >
-            {uiLanguage === "zh" ? "光标" : "Cursor"}
-          </button>
-        </div>
-        <div className="canvas-mode-switch-divider" />
-        <div className="canvas-mode-switch-group">
-          <button
-            type="button"
-            className={autoPopupEnabled ? "active toggle-btn two-line-btn" : "toggle-btn two-line-btn"}
-            onClick={() => setAutoPopupEnabled(!autoPopupEnabled)}
-            title={uiLanguage === "zh" ? "自动弹窗开关" : "Auto popup"}
-          >
-            {uiLanguage === "zh" ? "配平\n弹窗" : "Popup"}
-          </button>
-          <button
-            type="button"
-            className={flowAnimationEnabled ? "active toggle-btn two-line-btn" : "toggle-btn two-line-btn"}
-            onClick={() => setFlowAnimationEnabled(!flowAnimationEnabled)}
-            title={uiLanguage === "zh" ? "流向动画开关" : "Flow animation"}
-          >
-            {uiLanguage === "zh" ? "流向\n动画" : "Flow\nAnim"}
-          </button>
-          <button
-            type="button"
-            className={unitAutoScaleEnabled ? "active toggle-btn two-line-btn" : "toggle-btn two-line-btn"}
-            onClick={() => setUnitAutoScaleEnabled(!unitAutoScaleEnabled)}
-            title={uiLanguage === "zh" ? "单位切换自动换算开关" : "Unit auto convert"}
-          >
-            {uiLanguage === "zh" ? "单位\n换算" : "Unit\nConvert"}
-          </button>
-        </div>
-        <div className="canvas-mode-switch-divider" />
-        <div className="canvas-mode-switch-group">
-          <button
-            type="button"
-            className="action-btn"
-            style={{ minWidth: 38, fontSize: 18, fontWeight: 700, lineHeight: 1, padding: "4px 8px" }}
-            onClick={() => window.dispatchEvent(new Event("nebula:history-undo"))}
-            title={uiLanguage === "zh" ? "回退到上一版本（Ctrl+Z）" : "Undo to previous version (Ctrl+Z)"}
-          >
-            ⟲
-          </button>
-          <button
-            type="button"
-            className="action-btn"
-            style={{ minWidth: 38, fontSize: 18, fontWeight: 700, lineHeight: 1, padding: "4px 8px" }}
-            onClick={() => window.dispatchEvent(new Event("nebula:history-redo"))}
-            title={uiLanguage === "zh" ? "前进到下一版本（Ctrl+Shift+Z）" : "Redo to next version (Ctrl+Shift+Z)"}
-          >
-            ⟳
-          </button>
-          {activeCanvasKind === "pts_internal" && (
-            <button
-              type="button"
-              className="action-btn two-line-btn"
-              onClick={() => openPtsPortEditor()}
-              title={uiLanguage === "zh" ? "编辑当前 PTS 的端口" : "Edit PTS ports"}
-            >
-              {uiLanguage === "zh" ? "暴露\n端口" : "Ports"}
-            </button>
-          )}
-          {activeCanvasKind === "root" && (
-            <button
-              type="button"
-              className="action-btn two-line-btn"
-              onClick={() => props.onOpenProjectTarget?.()}
-              title={uiLanguage === "zh" ? "设置项目目标产品与产量" : "Target product"}
-            >
-              {uiLanguage === "zh" ? "目标\n产品" : "Target"}
-            </button>
-          )}
-          <button
-            type="button"
-            className="action-btn two-line-btn"
-            onClick={() => {
-              void (async () => {
-                await props.onBeforeAutoConnect?.();
-                autoConnectByUuid();
-              })();
-            }}
-            title={uiLanguage === "zh" ? "按 UUID 自动连线（唯一市场产品优先）" : "Auto connect by UUID"}
-          >
-            {uiLanguage === "zh" ? "自动\n连线" : "Auto\nLink"}
-          </button>
-        </div>
-      </div>
+      <CanvasTools
+        key={activeCanvasId}
+        mode={interactionMode}
+        onMode={setInteractionMode}
+        getPosition={getInsertPosition}
+        onOpenTarget={props.onOpenProjectTarget}
+        canPack={canPackSelection}
+        backgroundHidden={backgroundHidden}
+        onToggleBackground={() => setBackgroundHidden(value => !value)}
+      />
       {menu && (
-        <div className="context-menu" style={{ left: menu.x, top: menu.y }} onClick={() => setMenu(null)}>
+        <div ref={menuRef} className="context-menu" onClick={() => setMenu(null)}>
           {menu.kind === "edge" && (
             <>
               <button
@@ -818,46 +827,28 @@ function GraphCanvasInner(props: {
           )}
           {menu.kind === "node" && (
             <>
-              {!nodes.find((n) => n.id === menu.nodeId && n.data.nodeKind === "pts_module") && (
-                <button
-                  onClick={() => {
-                    openNodeInspector(menu.nodeId);
-                    setMenu(null);
-                  }}
-                >
-                  {uiLanguage === "zh" ? "编辑" : "Edit"}
+              {menuNode && menuNode.data.nodeKind !== "pts_module" && (
+                <button type="button" onClick={() => openNodeInspector(menu.nodeId)}>
+                  {menuNode.data.importMode === "locked"
+                    ? (uiLanguage === "zh" ? "查看清单" : "Inspect")
+                    : (uiLanguage === "zh" ? "编辑" : "Edit")}
                 </button>
               )}
-              <button
-                disabled={activeCanvasKind !== "root" || !nodes.find((n) => n.id === menu.nodeId && n.data.nodeKind === "pts_module")}
-                onClick={() => {
-                  openPtsPortEditor(menu.nodeId);
-                  setMenu(null);
-                }}
-              >
-                {uiLanguage === "zh" ? "编辑端口" : "Edit Ports"}
-              </button>
-              <button
-                disabled={!canPackSelection}
-                onClick={() => {
-                  packageSelectionAsPts();
-                  setMenu(null);
-                }}
-              >
-                {uiLanguage === "zh" ? "PTS封装" : "Pack as PTS"}
-              </button>
-              <button
-                disabled={
-                  activeCanvasKind !== "root" ||
-                  !nodes.find((n) => n.id === menu.nodeId && n.data.nodeKind === "pts_module")
-                }
-                onClick={() => {
-                  void props.onRequestUnpackPts?.(menu.nodeId);
-                  setMenu(null);
-                }}
-              >
-                {uiLanguage === "zh" ? "解封PTS" : "Unpack PTS"}
-              </button>
+              {activeCanvasKind === "root" && menuNode?.data.nodeKind === "pts_module" && (
+                <>
+                  <button type="button" onClick={() => openPtsPortEditor(menu.nodeId)}>
+                    {uiLanguage === "zh" ? "编辑端口" : "Edit ports"}
+                  </button>
+                  <button type="button" onClick={() => void props.onRequestUnpackPts?.(menu.nodeId)}>
+                    {uiLanguage === "zh" ? "解封 PTS" : "Unpack PTS"}
+                  </button>
+                </>
+              )}
+              {canPackSelection && (
+                <button type="button" onClick={() => packageSelectionAsPts()}>
+                  {uiLanguage === "zh" ? "封装为 PTS" : "Pack as PTS"}
+                </button>
+              )}
               <button
                 onClick={() => {
                   setCopiedNodeId(menu.nodeId);
@@ -878,111 +869,24 @@ function GraphCanvasInner(props: {
           )}
           {menu.kind === "pane" && (
             <>
-              {selection.nodeIds.length === 0 && selection.edgeIds.length === 0 && (
-                <>
-                  <div className="context-menu-submenu-wrap" onClick={(event) => event.stopPropagation()}>
-                    <button
-                      type="button"
-                      className="context-menu-submenu-trigger"
-                      onClick={(event) => event.stopPropagation()}
-                    >
-                      <span>{uiLanguage === "zh" ? "导入" : "Import"}</span>
-                      <span className="context-menu-submenu-arrow">›</span>
-                    </button>
-                    <div className="context-menu-submenu">
-                      <button
-                        onClick={() => {
-                          openUnitProcessImportDialog(menu.flowPos, "unit_process");
-                          setMenu(null);
-                        }}
-                      >
-                        {uiLanguage === "zh" ? "单元过程" : "Unit Process"}
-                      </button>
-                      <button
-                        onClick={() => {
-                          openUnitProcessImportDialog(menu.flowPos, "market_process");
-                          setMenu(null);
-                        }}
-                      >
-                        {uiLanguage === "zh" ? "市场过程" : "Market Process"}
-                      </button>
-                      <button
-                        onClick={() => {
-                          openUnitProcessImportDialog(menu.flowPos, "lci_dataset");
-                          setMenu(null);
-                        }}
-                      >
-                        {uiLanguage === "zh" ? "LCI数据集" : "LCI Dataset"}
-                      </button>
-                      {activeCanvasKind !== "pts_internal" && (
-                        <button
-                          onClick={() => {
-                            openUnitProcessImportDialog(menu.flowPos, "pts_module");
-                            setMenu(null);
-                          }}
-                        >
-                          {uiLanguage === "zh" ? "PTS模块" : "PTS Module"}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => {
-                      addBlankNodeAt("unit_process", menu.flowPos);
-                      setMenu(null);
-                    }}
-                  >
-                    {uiLanguage === "zh" ? "新建单元过程" : "New Unit Process"}
-                  </button>
-                  <button
-                    onClick={() => {
-                      addBlankNodeAt("market_process", menu.flowPos);
-                      setMenu(null);
-                    }}
-                  >
-                    {uiLanguage === "zh" ? "新建市场过程" : "New Market Process"}
-                  </button>
-                  {activeCanvasKind !== "pts_internal" && (
-                    <button
-                      onClick={() => {
-                        addBlankNodeAt("pts_module", menu.flowPos);
-                        setMenu(null);
-                      }}
-                    >
-                      {uiLanguage === "zh" ? "新建PTS模块" : "New PTS Module"}
-                    </button>
-                  )}
-                  <button
-                    onClick={() => {
-                      addBlankNodeAt("lci_dataset", menu.flowPos);
-                      setMenu(null);
-                    }}
-                  >
-                    {uiLanguage === "zh" ? "新建LCI数据集" : "New LCI Dataset"}
-                  </button>
-                </>
+              <button type="button" onClick={() => {
+                closeInspector();
+                addBlankNodeAt("unit_process", menu.flowPos);
+              }}>
+                {uiLanguage === "zh" ? "新建过程" : "New process"}
+              </button>
+              <button type="button" onClick={() => openUnitProcessImportDialog(menu.flowPos, "unit_process")}>
+                {uiLanguage === "zh" ? "导入过程节点" : "Import process"}
+              </button>
+              {canPackSelection && (
+                <button type="button" onClick={() => packageSelectionAsPts()}>
+                  {uiLanguage === "zh" ? "封装为 PTS" : "Pack as PTS"}
+                </button>
               )}
-              {selection.nodeIds.length > 0 && (
-                <>
-                  <button
-                    disabled={!canPackSelection}
-                    onClick={() => {
-                      packageSelectionAsPts();
-                      setMenu(null);
-                    }}
-                  >
-                    {uiLanguage === "zh" ? "PTS封装" : "Pack as PTS"}
-                  </button>
-                  <button
-                    disabled={!isSingleSelectedPts}
-                    onClick={() => {
-                      void props.onRequestUnpackPts?.(selection.nodeIds[0]);
-                      setMenu(null);
-                    }}
-                  >
-                    {uiLanguage === "zh" ? "解封PTS" : "Unpack PTS"}
-                  </button>
-                </>
+              {isSingleSelectedPts && (
+                <button type="button" onClick={() => void props.onRequestUnpackPts?.(selection.nodeIds[0])}>
+                  {uiLanguage === "zh" ? "解封 PTS" : "Unpack PTS"}
+                </button>
               )}
               <button
                 disabled={!copiedNodeId}
@@ -1000,23 +904,5 @@ function GraphCanvasInner(props: {
         </div>
       )}
     </div>
-  );
-}
-
-export function GraphCanvas(props: {
-  onBeforeAutoConnect?: () => Promise<void> | void;
-  onRequestUnpackPts?: (nodeId: string) => Promise<void> | void;
-  onOpenProjectTarget?: () => void;
-  canvasLoadKey?: string | number;
-}) {
-  return (
-    <ReactFlowProvider>
-      <GraphCanvasInner
-        canvasLoadKey={props.canvasLoadKey}
-        onBeforeAutoConnect={props.onBeforeAutoConnect}
-        onRequestUnpackPts={props.onRequestUnpackPts}
-        onOpenProjectTarget={props.onOpenProjectTarget}
-      />
-    </ReactFlowProvider>
   );
 }

@@ -17,6 +17,7 @@
     {
       "flow_uuid": "flow-eco-ch4",
       "flow_name": "Methane (synthetic eco)",
+      "compartment": "air",
       "flow_type": "Elementary flow",
       "default_unit": "kg",
       "unit_group": "Units of mass",

@@ -1,3 +1,4 @@
+import json
 from io import BytesIO
 from zipfile import ZipFile
 
@@ -107,6 +108,31 @@ def test_native_bundle_exports_checksums_and_restores_a_full_project_copy():
         assert pts_node["pts_published_artifact_id"] == restored_external.id
     finally:
         db.close()
+
+
+def test_native_bundle_recovers_legacy_run_without_rewriting_source():
+    project_id = seed_project()
+    alias = f"{project_id}:1"
+    with db_module.SessionLocal() as db:
+        for owner in (project_id, "other"):
+            db.add(RunJob(id=owner, model_version_id=alias, status="completed",
+                          request_json={"project_id": owner, "model_version_id": alias}, result_json={}))
+        db.commit()
+    with TestClient(app) as client:
+        exported = client.get(f"/api/native-project-bundles/projects/{project_id}")
+        with ZipFile(BytesIO(exported.content)) as archive:
+            jobs = {job["id"]: job for job in json.loads(archive.read("runs.json"))}
+        assert set(jobs) == {"run-native-1", project_id}
+        job = jobs[project_id]
+        assert job["model_version_id"] == job["request_json"]["model_version_id"] == "version-native-1"
+        receipt = client.post("/api/native-project-bundles/import?conflict_policy=rename",
+                              files={"file": ("copy.zip", exported.content, "application/zip")}).json()
+    with db_module.SessionLocal() as db:
+        assert db.get(RunJob, project_id).model_version_id == alias
+        version = db.query(ModelVersion).filter_by(model_id=receipt["project_id"]).one()
+        jobs = db.query(RunJob).filter_by(model_version_id=version.id).all()
+        assert len(jobs) == 2
+        assert any(job.request_json.get("model_version_id") == version.id for job in jobs)
 
 
 def test_native_bundle_conflict_policy_fail_is_non_mutating():

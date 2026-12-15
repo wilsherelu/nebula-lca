@@ -76,7 +76,7 @@ def build_matrices_from_snapshot(
             continue
         ref_exchange_by_process[proc_uuid] = ref_exchange
         amount = _to_float(ref_exchange.get("amount"))
-        if amount <= 0:
+        if amount is None or amount <= 0:
             issues.append(f"process {proc_uuid} has non-positive reference amount")
             amount = 1.0
         ref_amount_by_process[proc_uuid] = amount
@@ -164,7 +164,11 @@ def build_matrices_from_snapshot(
             issues.append(f"link references unknown process: {consumer} -> {provider}")
             continue
         quantity_mode = str(link.get("quantity_mode", "")).lower()
-        if quantity_mode == "dual":
+        if link.get("is_waste_treatment"):
+            input_amount = _to_float(link.get("amount"))
+            if input_amount is None or input_amount == 0:
+                continue
+        elif quantity_mode == "dual":
             provider_unit = str(link.get("provider_unit") or "")
             consumer_unit = str(link.get("consumer_unit") or "")
             # The matrix coefficient demands the provider's reference product. When the
@@ -174,7 +178,7 @@ def build_matrices_from_snapshot(
                                      and provider_unit != consumer_unit else link.get("consumer_amount"))
         else:
             input_amount = _to_float(link.get("amount"))
-        if input_amount is None or input_amount <= 0:
+        if input_amount is None or (input_amount <= 0 and not link.get("is_waste_treatment")):
             input_amount = _sum_exchange_amount(
                 exchanges_by_process.get(consumer, []),
                 flow_uuid=flow_uuid,
@@ -189,18 +193,16 @@ def build_matrices_from_snapshot(
         provider_conversion_factor = _to_float(link.get("provider_product_conversion_factor"))
         if provider_conversion_factor is None and provider_exchange_id:
             provider_conversion_factor = product_conversion_factor_by_exchange_id.get(provider_exchange_id)
-        provider_scale = None
-        if provider_conversion_factor is not None:
+        provider_scale = _to_float(link.get("provider_allocation_scale"))
+        if provider_scale is None and provider_exchange_id:
+            provider_scale = allocation_scale_by_exchange_id.get(provider_exchange_id)
+        if provider_conversion_factor is not None and (provider_conversion_factor != 0 or provider_scale != 0):
             if provider_conversion_factor <= 0:
                 issues.append(
                     f"link {provider} -> {consumer} has non-positive provider product conversion factor"
                 )
                 continue
             provider_scale = 1.0 / provider_conversion_factor
-        if provider_scale is None:
-            provider_scale = _to_float(link.get("provider_allocation_scale"))
-        if provider_scale is None and provider_exchange_id:
-            provider_scale = allocation_scale_by_exchange_id.get(provider_exchange_id)
         if provider_scale is None:
             provider_scale = 1.0
         if provider_scale < 0:

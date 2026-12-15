@@ -5,6 +5,8 @@ export type GraphPortRowProps = {
   direction: "input" | "output";
   portId: string;
   label: string;
+  tooltip?: string;
+  peerName?: string;
   rowStyle?: CSSProperties;
   labelStyle?: CSSProperties;
   handleStyle?: CSSProperties;
@@ -25,28 +27,39 @@ export function GraphPortRow({
   direction,
   portId,
   label,
+  tooltip,
+  peerName,
   rowStyle,
   labelStyle,
   handleStyle,
 }: GraphPortRowProps) {
+  const content = (
+    <>
+      <span style={labelStyle} title={tooltip ?? label}>{label}</span>
+      {peerName && (
+        <span title={peerName} style={{ flexShrink: 0, color: "#64748b", fontSize: 10, fontWeight: 600 }}>
+          @{Array.from(peerName).slice(0, 3).join("")}
+        </span>
+      )}
+    </>
+  );
+  const style: CSSProperties | undefined = peerName
+    ? { ...rowStyle, display: "flex", alignItems: "center", gap: 4, justifyContent: direction === "input" ? "space-between" : "flex-end" }
+    : rowStyle;
   if (direction === "input") {
     return (
-      <div style={rowStyle}>
+      <div style={style}>
         <Handle type="target" position={Position.Left} id={`in:${portId}`} style={handleStyle} />
         <Handle type="target" position={Position.Left} id={`inl:${portId}`} style={{ ...handleStyle, opacity: 0 }} />
         <Handle type="target" position={Position.Right} id={`inr:${portId}`} style={handleStyle} />
-        <span style={labelStyle} title={label}>
-          {label}
-        </span>
+        {content}
       </div>
     );
   }
   return (
-    <div style={rowStyle}>
+    <div style={style}>
       <Handle type="source" position={Position.Left} id={`outl:${portId}`} style={handleStyle} />
-      <span style={labelStyle} title={label}>
-        {label}
-      </span>
+      {content}
       <Handle type="source" position={Position.Right} id={`out:${portId}`} style={handleStyle} />
       <Handle type="source" position={Position.Right} id={`outr:${portId}`} style={{ ...handleStyle, opacity: 0 }} />
     </div>

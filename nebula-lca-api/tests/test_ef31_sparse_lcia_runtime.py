@@ -7,6 +7,7 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
 from openpyxl import Workbook
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -17,6 +18,7 @@ from app.models import (
     FlowRecord,
     LciBiosphereFlowKey,
     LciProcessVector,
+    LciVectorAxis,
     ReferenceProcess,
     UnitDefinition,
     UnitGroup,
@@ -166,6 +168,260 @@ def _graph(amount: float = 1.0) -> HybridGraph:
     )
 
 
+def test_saved_inventory_detects_revision_checksum_and_missing_vector():
+    from app.services.lci_runtime import bind_linked_inventory, linked_inventory_changed
+
+    db, engine = _db_session()
+    try:
+        _seed_lci_vector(db)
+        graph = _graph(amount=2.0)
+        vector = db.get(LciProcessVector, "proc-lci")
+        assert not linked_inventory_changed(db, graph)  # no revision in legacy saves
+        bind_linked_inventory(db, graph)
+        assert not linked_inventory_changed(db, graph)
+        vector.source_package_version = "second"
+        db.flush()
+        assert linked_inventory_changed(db, graph)
+        bind_linked_inventory(db, graph)
+        assert not linked_inventory_changed(db, graph)
+        vector.checksum = "0" * 64
+        db.flush()
+        assert linked_inventory_changed(db, graph)
+        bind_linked_inventory(db, graph)
+        db.delete(vector)
+        db.flush()
+        assert linked_inventory_changed(db, graph)
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_tiangong_background_is_pinned_once_in_self_contained_exports():
+    from app.main import _has_ecoinvent_lcia_content
+    from app.services.lci_runtime import expand_lci_vectors_into_graph
+    from app.tidas_export import _with_bundled_inventory
+
+    db, engine = _db_session()
+    try:
+        _seed_lci_vector(db)
+        vector = db.get(LciProcessVector, "proc-lci")
+        graph = _graph(amount=2.0)
+        raw = graph.model_dump(mode="json", by_alias=True)
+        vector.source = "ecoinvent_3.11"
+        db.flush()
+        assert _has_ecoinvent_lcia_content(graph, db)
+        assert _with_bundled_inventory(db, raw, "self_contained") is raw
+        vector.source = "tiangong"
+        db.flush()
+        assert not _has_ecoinvent_lcia_content(graph, db)
+        assert _with_bundled_inventory(db, raw, "platform_light") is raw
+        pinned = _with_bundled_inventory(db, raw, "self_contained")
+        assert len(raw["nodes"][0]["outputs"]) == 1
+        assert pinned["metadata"]["tidas_inventory_revisions"]["node-lci"]["version"] == "test"
+        restored = HybridGraph.model_validate(pinned)
+        assert [p.amount for p in restored.nodes[0].outputs] == [2, 2, 0.2]
+        assert expand_lci_vectors_into_graph(db, restored).expanded_port_count == 0
+        db.delete(vector)
+        db.flush()
+        assert not expand_lci_vectors_into_graph(db, restored).missing_vectors
+        assert expand_lci_vectors_into_graph(db, graph).missing_vectors == ["proc-lci"]
+    finally:
+        db.close()
+        engine.dispose()
+
+
+@pytest.mark.parametrize("compartment,amount,expected_input,expected_output", [
+    ("Air; urban", 1, -1, 1),
+    ("emissions/water", -2, -2, 2),
+    ("Natural resources, water", 3, 3, -3),
+    ("land use/land transformation", -2, 2, -2),
+    (None, -4, None, None),
+])
+def test_foreground_direction_uses_compartment(compartment, amount, expected_input, expected_output):
+    from app.main import _foreground_elementary_amount
+
+    assert _foreground_elementary_amount(amount, "input", compartment) == expected_input
+    assert _foreground_elementary_amount(amount, "output", compartment) == expected_output
+
+
+def test_repeated_inventory_keys_survive_legacy_reads_and_sync():
+    from types import SimpleNamespace
+    from app.api.data_platforms import _upsert_lci_vector
+    from app.services.lci_runtime import load_process_vectors
+
+    db, engine = _db_session()
+    try:
+        _seed_lci_vector(db)
+        key = db.query(LciBiosphereFlowKey).filter_by(flow_uuid="flow-co2").one().flow_key_id
+        legacy = pack_lci_vector([key] * 3, [1e16, 1.0, -1e16])
+        row = db.get(LciProcessVector, "proc-lci")
+        row.nnz = legacy.nnz
+        row.flow_key_ids_blob = legacy.flow_key_ids_blob
+        row.amounts_blob = legacy.amounts_blob
+        row.checksum = legacy.checksum
+        db.flush()
+        assert load_process_vectors(db, ["proc-lci"])["proc-lci"] == {key: 1.0}
+        assert row.nnz == 3
+
+        base = {"flow_uuid": "flow-co2", "unit": "kg", "compartment": "air", "direction": "output"}
+        items = [{**base, "amount": n} for n in (1.0, 2.0, -0.5)]
+        items.extend([{**base, "amount": 4.0, "direction": "input"},
+                      {**base, "amount": 5.0, "unit": "g"},
+                      {**base, "amount": 6.0, "compartment": "water"}])
+        for ordered in (items, items[::-1]):
+            assert _upsert_lci_vector(db, account=SimpleNamespace(platform="tiangong"),
+                                      process_uuid="proc-lci", vector_payload={"items": ordered}, warnings=[])
+            db.flush()
+            assert row.nnz == 4
+            assert sorted(load_process_vectors(db, ["proc-lci"])["proc-lci"].values()) == [2.5, 4, 5, 6]
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_sparse_inventory_combines_grams_and_kilograms_before_characterization(tmp_path: Path) -> None:
+    from app.services.ef31_sparse_lcia_runtime import InventoryUnitError, characterize_inventory
+
+    _write_runtime(tmp_path)
+    db, engine = _db_session()
+    try:
+        _seed_lci_vector(db)
+        runtime = load_active_ef31_sparse_runtime(runtime_root=tmp_path)
+        kg = db.query(LciBiosphereFlowKey).filter_by(flow_uuid="flow-co2").one()
+        grams = LciBiosphereFlowKey(flow_uuid="flow-co2", direction="output", canonical_unit="g")
+        db.add(grams)
+        db.add(UnitDefinition(unit_group="mass", unit_name="g", factor_to_reference=0.001, is_reference=False))
+        db.flush()
+        inventory = {kg.flow_key_id: 1, grams.flow_key_id: 500}
+        assert characterize_inventory(db, inventory, runtime)["values"] == [1.5]
+        grams.canonical_unit = "kWh"
+        db.flush()
+        with pytest.raises(InventoryUnitError, match="kWh to kg"):
+            characterize_inventory(db, inventory, runtime)
+    finally:
+        db.close()
+        engine.dispose()
+
+
+@pytest.mark.parametrize("compression_level", [0, 1])
+@pytest.mark.parametrize("shared_axis", [False, True])
+def test_inventory_checksum_covers_decodable_amounts_and_keys(compression_level, shared_axis):
+    from app.services.lci_runtime import InventoryChecksumMismatch, load_process_vectors
+    from app.tidas_export import _with_bundled_inventory
+
+    db, engine = _db_session()
+    try:
+        _seed_lci_vector(db)
+        vector = db.get(LciProcessVector, "proc-lci")
+        vector.source = "tiangong"
+        original = load_process_vectors(db, ["proc-lci"])
+        keys = sorted(original["proc-lci"])
+        packed = pack_lci_vector(keys, [1.0, 0.1], compression_level=compression_level)
+        vector.compression = packed.compression
+        vector.amounts_blob = packed.amounts_blob
+        if shared_axis:
+            axis = LciVectorAxis(nnz=2, flow_key_ids_blob=packed.flow_key_ids_blob,
+                                 compression=packed.compression, checksum="synthetic")
+            db.add(axis)
+            db.flush()
+            vector.axis_id = axis.axis_id
+            vector.flow_key_ids_blob = None
+        else:
+            vector.flow_key_ids_blob = packed.flow_key_ids_blob
+        db.flush()
+        assert load_process_vectors(db, ["proc-lci"]) == original
+        vector.amounts_blob = pack_lci_vector(keys, [10.0, 0.1], compression_level=compression_level).amounts_blob
+        db.flush()
+        with pytest.raises(InventoryChecksumMismatch):
+            _with_bundled_inventory(db, _graph(amount=2.0).model_dump(mode="json"), "self_contained")
+        vector.amounts_blob = packed.amounts_blob
+        changed = pack_lci_vector([101, 102], [1.0, 0.1], compression_level=compression_level)
+        if shared_axis:
+            axis.flow_key_ids_blob = changed.flow_key_ids_blob
+        else:
+            vector.flow_key_ids_blob = changed.flow_key_ids_blob
+        db.flush()
+        with pytest.raises(InventoryChecksumMismatch):
+            load_process_vectors(db, ["proc-lci"])
+        vector.checksum = None
+        db.flush()
+        assert load_process_vectors(db, ["proc-lci"])["proc-lci"] == {101: 1.0, 102: 0.1}
+    finally:
+        db.close()
+        engine.dispose()
+
+
+@pytest.mark.parametrize("damage", ["inline", "axis", "axis_length", "axis_conflict", "axis_blob", "amounts"])
+def test_invalid_inventory_vector_blocks_calculation_and_export(tmp_path: Path, damage: str) -> None:
+    from app.services.lci_runtime import InvalidInventoryVector, load_process_vectors
+    from app.tidas_export import _with_bundled_inventory
+
+    _write_runtime(tmp_path)
+    db, engine = _db_session()
+    try:
+        _seed_lci_vector(db)
+        vector = db.get(LciProcessVector, "proc-lci")
+        vector.source = "tiangong"
+        original = load_process_vectors(db, ["proc-lci"])
+        axis = LciVectorAxis(nnz=vector.nnz, flow_key_ids_blob=vector.flow_key_ids_blob, checksum="synthetic")
+        db.add(axis)
+        db.flush()
+        vector.axis_id = axis.axis_id
+        vector.flow_key_ids_blob = None
+        db.flush()
+        assert load_process_vectors(db, ["proc-lci"]) == original
+        if damage == "inline":
+            vector.axis_id = None
+        elif damage == "axis":
+            vector.axis_id = axis.axis_id + 1
+        elif damage == "axis_length":
+            axis.nnz = 1
+            axis.flow_key_ids_blob = pack_lci_vector([1], [1.0]).flow_key_ids_blob
+        elif damage == "axis_conflict":
+            vector.flow_key_ids_blob = pack_lci_vector([101, 102], [1.0, 0.1]).flow_key_ids_blob
+        elif damage == "axis_blob":
+            axis.flow_key_ids_blob = b"invalid"
+        else:
+            vector.amounts_blob = b"invalid"
+        db.flush()
+        graph = _graph(amount=2.0)
+        with pytest.raises(InvalidInventoryVector) as error:
+            try_run_direct_sparse_lcia(db=db, graph=graph, lcia_methods=["EF v3.1"], runtime_root=tmp_path)
+        assert error.value.details["process_uuids"] == ["proc-lci"]
+        with pytest.raises(InvalidInventoryVector):
+            _with_bundled_inventory(db, graph.model_dump(mode="json", by_alias=True), "self_contained")
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_incomplete_flow_index_blocks_partial_inventory_and_export(tmp_path: Path) -> None:
+    from app.services.lci_runtime import MissingInventoryFlowKeys
+    from app.tidas_export import _with_bundled_inventory
+
+    _write_runtime(tmp_path)
+    db, engine = _db_session()
+    try:
+        _seed_lci_vector(db)
+        db.get(LciProcessVector, "proc-lci").source = "tiangong"
+        key = db.query(LciBiosphereFlowKey).order_by(LciBiosphereFlowKey.flow_key_id).first()
+        missing_id = key.flow_key_id
+        db.delete(key)
+        db.flush()
+        graph = _graph(amount=2.0)
+        with pytest.raises(MissingInventoryFlowKeys) as direct:
+            try_run_direct_sparse_lcia(db=db, graph=graph, lcia_methods=["EF v3.1"], runtime_root=tmp_path)
+        assert direct.value.ids == [missing_id]
+        raw = graph.model_dump(mode="json", by_alias=True)
+        with pytest.raises(MissingInventoryFlowKeys) as export:
+            _with_bundled_inventory(db, raw, "self_contained")
+        assert export.value.ids == [missing_id]
+        assert _with_bundled_inventory(db, raw, "platform_light") is raw
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_direct_sparse_lcia_scales_lci_vector_by_demand(tmp_path: Path) -> None:
     runtime_root = tmp_path / "runtime"
     _write_runtime(runtime_root)
@@ -193,12 +449,23 @@ def test_direct_sparse_lcia_scales_lci_vector_by_demand(tmp_path: Path) -> None:
         engine.dispose()
 
 
-def test_hybrid_sparse_lcia_keeps_terminal_lci_vectors_compressed(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reference,unit,co2_unit,expected", [
+    (1.0, "kg", "kg", [7.5, 3.5]),
+    (2.0, "kg", "kg", [4.0, 1.75]),
+    (2000.0, "g", "kg", [4.0, 1.75]),
+    (2000.0, "g", "g", [3.001, 1.2505]),
+])
+def test_hybrid_sparse_lcia_keeps_terminal_lci_vectors_compressed(tmp_path: Path, reference, unit, co2_unit, expected, monkeypatch) -> None:
     runtime_root = tmp_path / "runtime-hybrid"
     _write_runtime(runtime_root)
     db, engine = _db_session()
     try:
         _seed_lci_vector(db)
+        db.get(ReferenceProcess, "proc-lci").process_json = {
+            "reference_product_amount": reference, "reference_product_unit": unit,
+        }
+        db.query(LciBiosphereFlowKey).filter_by(flow_uuid="flow-co2").one().canonical_unit = co2_unit
+        db.add(UnitDefinition(unit_group="mass", unit_name="g", factor_to_reference=0.001, is_reference=False))
         db.add(FlowRecord(
             flow_uuid="foreground-product",
             flow_name="foreground product",
@@ -271,6 +538,14 @@ def test_hybrid_sparse_lcia_keeps_terminal_lci_vectors_compressed(tmp_path: Path
             )],
         )
 
+        from app.services import ef31_sparse_lcia_runtime as sparse
+        original = sparse.apply_elementary_mappings_to_snapshot
+
+        def check_native(snapshot, *, preserve_native_uuids):
+            assert "flow-co2" in preserve_native_uuids
+            return original(snapshot, preserve_native_uuids=preserve_native_uuids)
+
+        monkeypatch.setattr(sparse, "apply_elementary_mappings_to_snapshot", check_native)
         result = try_run_hybrid_sparse_lcia(
             db=db,
             graph=graph,
@@ -288,7 +563,10 @@ def test_hybrid_sparse_lcia_keeps_terminal_lci_vectors_compressed(tmp_path: Path
         assert output["lci_vector_runtime"]["mode"] == "hybrid_sparse_ef31_v1"
         assert output["lci_vector_runtime"]["materialized_port_count"] == 0
         assert output["process_index"] == ["proc-foreground", "proc-lci"]
-        assert output["values"][0] == [7.5, 3.5]
+        assert output["values"][0] == pytest.approx(expected)
+        basis, = output["lci_vector_runtime"]["provenance"]
+        assert basis["reference_unit"] == unit and basis["reference_amount"] == reference
+        assert basis["scale"] == (1.0 if reference == 1.0 else 0.5)
         assert output["summary"]["elementary_flow_count"] == 2
     finally:
         db.close()

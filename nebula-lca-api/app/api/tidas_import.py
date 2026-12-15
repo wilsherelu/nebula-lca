@@ -476,6 +476,7 @@ async def import_tidas_processes(
                 "process_name": process_record.get("process_name"),
                 "process_name_zh": process_record.get("process_name_zh"),
                 "process_name_en": process_record.get("process_name_en"),
+                "tidas_process_name": process_record.get("tidas_process_name"),
                 "location": process_record.get("location"),
                 "process_type": "unit_process",
                 "reference_flow_internal_id": process_record.get("reference_flow_internal_id"),
@@ -565,6 +566,24 @@ async def import_tidas_processes(
 
 # ── Import models route ───────────────────────────────────────────────────
 
+
+def _has_broken_connections(report: dict, model_uuid: str, unresolved: list[dict]) -> bool:
+    """Never count a graph missing explicit instances or supplier links as valid."""
+    report["unresolved_items"].extend(unresolved)
+    report["unresolved_count"] = len(report["unresolved_items"])
+    broken = [item["edge_id"] for item in unresolved if item.get("type") == "invalid_process_connection"]
+    missing = [item["node_id"] for item in unresolved
+               if item.get("type") == "missing_process_reference" and item.get("node_id")]
+    if not broken and not missing:
+        return False
+    report["failed"] += 1
+    if broken:
+        report["errors"].append(f"{model_uuid}: invalid_process_connection: {', '.join(broken)}")
+    if missing:
+        report["errors"].append(f"{model_uuid}: missing_process_reference: {', '.join(missing)}")
+    return True
+
+
 @_api_router.post("/tidas/models", response_model=TidasImportReportResponse)
 @_base_router.post("/tidas/models", response_model=TidasImportReportResponse)
 async def import_tidas_models(
@@ -631,18 +650,6 @@ async def import_tidas_models(
                 report["unresolved_items"].extend(unresolved_items)
                 report["unresolved_count"] = len(report["unresolved_items"])
 
-            report["inserted"] += 1
-            if payload.dry_run:
-                continue
-            now = datetime.utcnow()
-            model_row = Model(
-                name=str(model_record.get("model_name") or model_uuid),
-                description=f"Imported from TIDAS lifecycle model JSON (source_model_uuid={model_uuid})",
-                updated_at=now,
-            )
-            db.add(model_row)
-            db.flush()
-            report["created_projects"].append({"project_id": str(model_row.id), "name": str(model_row.name)})
             try:
                 graph_json, graph_unresolved = _build_graph(
                     db=db,
@@ -662,9 +669,22 @@ async def import_tidas_models(
                         "details": exc.details,
                     },
                 ) from exc
-            if graph_unresolved:
-                report["unresolved_items"].extend(graph_unresolved)
-                report["unresolved_count"] = len(report["unresolved_items"])
+            if _has_broken_connections(report, model_uuid, graph_unresolved):
+                continue
+            report["inserted"] += 1
+            if payload.dry_run:
+                continue
+            now = datetime.utcnow()
+            model_row = Model(
+                name=str(model_record.get("model_name") or model_uuid),
+                reference_product=model_record.get("reference_product"),
+                functional_unit=model_record.get("functional_unit"),
+                description=f"Imported from TIDAS lifecycle model JSON (source_model_uuid={model_uuid})",
+                updated_at=now,
+            )
+            db.add(model_row)
+            db.flush()
+            report["created_projects"].append({"project_id": str(model_row.id), "name": str(model_row.name)})
             if graph_json is not None:
                 _create_version(
                     db=db,
@@ -745,29 +765,45 @@ async def import_tidas_bundle(
     report = _build_base(import_type="bundle", payload=payload)
     source_name, raw_bytes = await _read(file)
     report["source_path"] = f"upload://{source_name}"
+    verified_unit_groups: list[dict] = []
+    project_extension: dict = {}
     manifest, flow_items, process_items, model_items, bundle_errors = _bundle(
         source_name=source_name,
         raw_bytes=raw_bytes,
+        verified_unit_groups=verified_unit_groups,
+        project_extension=project_extension,
     )
+    nebula_project = bool(project_extension.get("detected"))
     report["errors"].extend(bundle_errors)
     report["failed"] += len(bundle_errors)
     report["total_files"] = len(flow_items) + len(process_items) + len(model_items)
     report["warnings"].extend([f"bundle missing process: {item}" for item in list(manifest.get("missing_processes") or [])])
     report["warnings"].extend([f"bundle missing flow: {item}" for item in list(manifest.get("missing_flows") or [])])
 
-    if bundle_errors and payload.strict_mode:
+    if bundle_errors and (payload.strict_mode or nebula_project):
         db.rollback()
-        report["warnings"].append("strict_mode rollback: bundle manifest/structure invalid")
+        report["warnings"].append("bundle manifest/structure invalid")
         persisted = _persist(db, report)
         raise HTTPException(
             status_code=400,
             detail={
                 "code": "TIDAS_BUNDLE_INVALID",
                 "job_id": persisted.job_id,
-                "message": "TIDAS bundle invalid in strict_mode",
+                "message": "TIDAS bundle invalid",
                 "errors": report["errors"][:50],
             },
         )
+
+    # Do not cache any flow IDs that might disappear when the preview rolls back.
+    existing_flow_uuids = _flow_uuid(db)
+    # Graph reconstruction queries the session catalog. Stage its dependencies
+    # in the same transaction for previews, then roll back before persisting the report.
+    if not bundle_errors:
+        from ..services.tidas_import_core import _restore_bundle_unit_groups
+
+        _restore_bundle_unit_groups(db, verified_unit_groups)
+
+    from ..services.flow_versions import restore_bundle_flow_snapshots
 
     bundle_flow_uuids: set[str] = set()
     staged_flow_records: dict[str, dict] = {}
@@ -798,16 +834,17 @@ async def import_tidas_bundle(
                     db,
                     flow_record,
                     report,
-                    dry_run=payload.dry_run,
+                    dry_run=False,
                     upsert_mode=payload.upsert_mode,
                     source_namespace=TG_NAMESPACE,
                     source_version=TG_VERSION,
                 )
+                restore_bundle_flow_snapshots(db, flow_uuid, row.get("json_tg_flow_versions"))
             except ValueError as exc:
                 report["failed"] += 1
                 report["errors"].append(f"{source_entry}: {exc}")
 
-    valid_flow_uuids = _flow_uuid(db).union(bundle_flow_uuids)
+    valid_flow_uuids = existing_flow_uuids.union(bundle_flow_uuids)
     if not payload.dry_run:
         db.flush()
         _refresh()
@@ -827,9 +864,6 @@ async def import_tidas_bundle(
             process_uuid = str(process_record["process_uuid"])
             bundle_process_uuids.add(process_uuid)
             existing = db.get(ReferenceProcess, process_uuid)
-            if existing is not None and payload.upsert_mode == "skip":
-                report["skipped"] += 1
-                continue
 
             kept_exchanges, filtered = _filter(
                 process_uuid=process_uuid,
@@ -851,6 +885,7 @@ async def import_tidas_bundle(
                 "process_name": process_record.get("process_name"),
                 "process_name_zh": process_record.get("process_name_zh"),
                 "process_name_en": process_record.get("process_name_en"),
+                "tidas_process_name": process_record.get("tidas_process_name"),
                 "location": process_record.get("location"),
                 "process_type": "unit_process",
                 "reference_flow_internal_id": process_record.get("reference_flow_internal_id"),
@@ -860,6 +895,13 @@ async def import_tidas_bundle(
                 "source": "tidas_bundle_process_import",
             }
             bundle_process_json_by_uuid[process_uuid] = normalized_json
+            dataset_uuid = process_record.get("dataset_uuid")
+            if dataset_uuid:
+                bundle_process_uuids.add(dataset_uuid)
+                bundle_process_json_by_uuid[dataset_uuid] = normalized_json
+            if existing is not None and payload.upsert_mode == "skip":
+                report["skipped"] += 1
+                continue
             process_report = ProcessImportReportResponse(
                 process_uuid=process_uuid,
                 source_process_uuid=None,
@@ -916,7 +958,7 @@ async def import_tidas_bundle(
         report["failed"] += len(parse_errors)
         for row in rows:
             report["total_records"] += 1
-            model_record, err = _extract_model(row)
+            model_record, err = _extract_model(row, project_extension=project_extension if nebula_project else None)
             if err:
                 report["failed"] += 1
                 report["errors"].append(f"{source_entry}: {err}")
@@ -944,9 +986,6 @@ async def import_tidas_bundle(
                 report["unresolved_items"].extend(unresolved_items)
                 report["unresolved_count"] = len(report["unresolved_items"])
 
-            if payload.dry_run:
-                report["inserted"] += 1
-                continue
             try:
                 graph_json, graph_unresolved = _build_graph(
                     db=db,
@@ -967,9 +1006,8 @@ async def import_tidas_bundle(
                         "details": exc.details,
                     },
                 ) from exc
-            if graph_unresolved:
-                report["unresolved_items"].extend(graph_unresolved)
-                report["unresolved_count"] = len(report["unresolved_items"])
+            if _has_broken_connections(report, model_uuid, graph_unresolved):
+                continue
             if graph_json is not None:
                 mismatched_elementary = _misclassified_elementary(graph_json, bundle_elementary_flow_uuids)
                 if mismatched_elementary:
@@ -980,10 +1018,17 @@ async def import_tidas_bundle(
                     )
                     continue
             report["inserted"] += 1
+            if payload.dry_run:
+                continue
             now = datetime.utcnow()
             model_row = Model(
                 name=str(model_record.get("model_name") or model_uuid),
-                description=f"Imported from TIDAS bundle ZIP (source_model_uuid={model_uuid})",
+                reference_product=model_record.get("reference_product"),
+                functional_unit=model_record.get("functional_unit"),
+                system_boundary=model_record.get("system_boundary"),
+                time_representativeness=model_record.get("time_representativeness"),
+                geography=model_record.get("geography"),
+                description=model_record.get("description") or f"Imported from TIDAS bundle ZIP (source_model_uuid={model_uuid})",
                 updated_at=now,
             )
             db.add(model_row)
@@ -996,16 +1041,16 @@ async def import_tidas_bundle(
                     graph_json=graph_json,
                 )
 
-    if payload.strict_mode and report["failed"] > 0:
+    if (payload.strict_mode or nebula_project) and report["failed"] > 0:
         db.rollback()
-        report["warnings"].append("strict_mode rollback: import aborted due to structural errors")
+        report["warnings"].append("bundle import rolled back due to structural errors")
         persisted = _persist(db, report)
         raise HTTPException(
             status_code=400,
             detail={
                 "code": "TIDAS_IMPORT_STRICT_FAILED",
                 "job_id": persisted.job_id,
-                "message": "TIDAS bundle import failed in strict_mode",
+                "message": "TIDAS bundle import failed",
                 "failed": report["failed"],
                 "errors": report["errors"][:50],
             },

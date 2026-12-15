@@ -6,7 +6,9 @@ import uuid
 import io
 import zipfile
 import re
+from math import isfinite
 from collections import Counter, defaultdict
+from functools import lru_cache
 from datetime import datetime
 from itertools import chain
 from pathlib import Path
@@ -15,12 +17,15 @@ import traceback
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from numpy.linalg import LinAlgError
 from sqlalchemy import case, func, inspect, text
 from sqlalchemy.orm import Session
-from .config import settings
+from .config import WORKSPACE_ROOT, settings
 from .allocation import calculate_product_allocation, raise_for_multi_product_unit_group_violations
 from .database import Base, SessionLocal, engine, get_db
 from .flow_unit_semantics import (
+    _same_group_identity,
+    _unit_factor,
     build_unit_reference_maps,
     build_unit_group_identity_map,
     collect_flow_default_unit_conversion_violations,
@@ -44,6 +49,7 @@ from .models import (
     UnitGroup,
 )
 from .schemas import (
+    is_generated_carbon_release,
     ImportUnitGroupsRequest,
     ImportUnitGroupsResponse,
     DeleteFlowsResponse,
@@ -141,8 +147,8 @@ from .schemas import (
 from .ingest import convert_unit_value, import_flows_from_file, import_unit_groups_from_excel, load_ef31_flow_uuid_set
 from .ingest import import_processes_from_json
 from .preprocess import normalize_graph_units_to_reference
-from .solver import to_tiangong_like
-from .solver_adapter import run_tiangong_lcia, _resolve_embedded_ef31_dirs
+from .solver import product_allocation_factors, to_tiangong_like
+from .solver_adapter import build_tiangong_technosphere, run_tiangong_lcia, _resolve_embedded_ef31_dirs
 from .schema_maintenance import (
     backfill_ecoinvent_unit_group_sources,
     backfill_tidas_unit_group_sources,
@@ -160,15 +166,19 @@ from .services import graph_storage as _gs
 from .services import catalog_cache as _cc
 from .services import pts_resources as _pr
 from .services.flow_versions import get_flow_version
-from .services.ef31_sparse_lcia_runtime import try_run_direct_sparse_lcia, try_run_hybrid_sparse_lcia
+from .services.ef31_sparse_lcia_runtime import InventoryUnitError, try_run_direct_sparse_lcia, try_run_hybrid_sparse_lcia
 from .services.ef31_runtime_csv import ACTIVE_MANIFEST_NAME, DEFAULT_EF31_RUNTIME_ROOT
-from .services.lci_runtime import expand_lci_vectors_into_graph
+from .services.lci_runtime import (
+    InventoryIntegrityError, bind_linked_inventory, expand_lci_vectors_into_graph,
+    has_embedded_lci_vector, linked_inventory_changed,
+)
 from .api.projects import _base_router, _api_router as _api_projects_router
 from .api.paginated_projects import _router as _paginated_projects_router
 from .api.export_tidas import _base_router as _export_tidas_base_router, _api_router as _export_tidas_api_router
 from .api.ef31_import import _base_router as _ef31_import_base_router, _api_router as _ef31_import_api_router
 from .api.tidas_import import _base_router as _tidas_import_base_router, _api_router as _tidas_import_api_router
 from .api.reference_catalog import _base_router as _ref_catalog_base_router, _api_router as _ref_catalog_api_router
+from .services.reference_catalog import elementary_source_ids
 from .api.intermediate_flow_links import api_router as _intermediate_flow_links_router
 from .api.native_project_bundles import router as _native_project_bundles_router
 
@@ -285,6 +295,14 @@ from .services.project_versions import (
 )
 app = FastAPI(title=settings.app_name, version="0.1.0")
 
+
+@app.exception_handler(InventoryIntegrityError)
+async def inventory_integrity_error_handler(_request, exc: InventoryIntegrityError):
+    return JSONResponse(status_code=409, content={
+        "detail": {"code": exc.code, "message": str(exc), **exc.details},
+    })
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
@@ -397,6 +415,78 @@ def get_model_or_404(db: Session, model_id: str) -> Model:
     if not model:
         raise HTTPException(status_code=404, detail="Project not found")
     return model
+
+def _run_exchange_signature(graph: HybridGraph) -> tuple:
+    """Compare physical exchanges independently of canvas positions and display names."""
+    nodes = {}
+    for node in graph.nodes:
+        products = [port for port in node.outputs if port.isProduct and port.type != "biosphere"]
+        reference = _gc.solver_reference_port(node, products)
+        reference_key = (reference.direction, reference.id) if reference else None
+        ports = {
+            (side, port.id): (
+                port.flowUuid, port.type, bool(port.isProduct), port.amount, port.unit, port.externalSaleAmount or 0,
+                # The same stored factors can be ignored under quantity allocation.
+                port.allocationFactor, port.allocationBasis or {}, port.allocationWeight,
+                port.allocationWeightUnitGroup,
+            )
+            for side, items in (("in", node.inputs), ("out", node.outputs))
+            for port in items
+        }
+        missing_amounts = frozenset(
+            (port.direction, port.id)
+            for port in (*node.inputs, *node.outputs, *node.emissions)
+            if port.amount_missing
+        )
+        nodes[node.id] = (node.process_uuid, node.node_kind, node.mode, node.allocation_method,
+                          node.pts_published_artifact_id, reference_key, ports, missing_amounts)
+    edges = {
+        edge.id: (
+            edge.fromNode, edge.toNode, edge.flowUuid, edge.consumer_flow_uuid or edge.flowUuid,
+            edge.providerAmount, edge.provider_unit or edge.unit,
+            edge.consumerAmount, edge.consumer_unit or edge.unit,
+        )
+        for edge in graph.exchanges
+    }
+    return graph.functionalUnit, nodes, edges
+
+
+def _bind_run_version(payload: RunRequest, db: Session) -> RunRequest:
+    """Resolve the editor's project:version locator before storing a RunJob FK."""
+    locator = (payload.model_version_id or "").strip()
+    if not locator:
+        return payload
+    if ":" in locator:
+        project, number = locator.rsplit(":", 1)
+        if not project or not re.fullmatch(r"[1-9][0-9]{0,9}", number) or int(number) > 2147483647:
+            raise HTTPException(status_code=422, detail={"code": "MODEL_VERSION_INVALID"})
+        version = db.query(ModelVersion).filter_by(model_id=project, version=int(number)).one_or_none()
+    else:
+        version = db.get(ModelVersion, locator)
+    if version is None:
+        raise HTTPException(status_code=404, detail={"code": "MODEL_VERSION_NOT_FOUND"})
+    if any(key and key != version.model_id for key in (payload.project_id, payload.model_id)):
+        raise HTTPException(status_code=409, detail={"code": "MODEL_VERSION_PROJECT_MISMATCH"})
+    saved = HybridGraph.model_validate(_hydrate_graph_for_api(version.hybrid_graph_json, db=db))
+    if linked_inventory_changed(db, saved):
+        raise HTTPException(status_code=409, detail={
+            "code": "MODEL_INVENTORY_REVISION_CHANGED",
+            "message": "背景清单与保存版本不一致，请恢复原清单或另存新版本后计算。",
+        })
+    normalize_graph_product_flags(saved)
+    submitted = payload.graph
+    if any(node.node_kind == "pts_module" for node in saved.nodes):
+        # The editor may submit a PTS shell without its derived external ports.
+        submitted = submitted.model_copy(deep=True)
+        for graph in (saved, submitted):
+            _project_pts_external_ports_into_graph(db=db, project_id=version.model_id, graph=graph)
+    if _run_exchange_signature(saved) != _run_exchange_signature(submitted):
+        raise HTTPException(status_code=409, detail={
+            "code": "MODEL_VERSION_EXCHANGE_MISMATCH",
+            "message": "当前模型与指定版本的交换数据不一致，请保存当前模型或重新打开指定版本后再计算。",
+        })
+    return payload.model_copy(update={"model_version_id": version.id, "project_id": version.model_id})
+
 
 def resolve_project_id_for_run(payload: RunRequest, db: Session) -> str:
     if payload.project_id:
@@ -658,12 +748,12 @@ def _build_process_unit_map_from_snapshot(snapshot: dict) -> dict[str, dict]:
         ref_exchange = exchange_by_id.get(ref_exchange_id, {})
         flow_uuid = str(ref_exchange.get("flow_uuid") or "")
         flow_row = flow_by_uuid.get(flow_uuid, {})
-        unit_group = str(flow_row.get("unit_group_uuid") or "")
+        unit_group = str(ref_exchange.get("unit_group") or flow_row.get("unit_group_uuid") or "")
         if unit_group.startswith("unit_group::"):
             unit_group = unit_group.removeprefix("unit_group::")
         process_unit_map[process_uuid] = {
             "reference_flow_uuid": flow_uuid,
-            "reference_unit": str(flow_row.get("default_unit_uuid") or ""),
+            "reference_unit": str(ref_exchange.get("unit") or flow_row.get("default_unit_uuid") or ""),
             "reference_unit_group": unit_group,
         }
     return process_unit_map
@@ -714,9 +804,9 @@ def _build_product_result_view_from_graph(
         process_location = str(node.location or "")
         if not process_uuid:
             continue
-        reference_port = next((port for port in node.outputs if port.type != "biosphere" and bool(port.isProduct)), None)
         product_outputs = [port for port in node.outputs if port.type != "biosphere" and bool(port.isProduct)]
-        product_conversion_factor_by_port_id: dict[str, float] = {}
+        reference_port = _gc.find_declared_reference_product_port(node, product_outputs) or next(iter(product_outputs), None)
+        product_factors_by_port_id: dict[str, tuple[float, float]] = {}
         if product_outputs:
             allocation = calculate_product_allocation(
                 product_outputs,
@@ -741,8 +831,8 @@ def _build_product_result_view_from_graph(
             }
             for port_id, fraction in (allocation.factors or {}).items():
                 baseline = baseline_fraction_by_port_id.get(str(port_id))
-                if baseline is not None and baseline > 0 and float(fraction) > 0:
-                    product_conversion_factor_by_port_id[str(port_id)] = baseline / float(fraction)
+                if baseline is not None and baseline > 0 and fraction >= 0:
+                    product_factors_by_port_id[str(port_id)] = product_allocation_factors(baseline, fraction)
         for port in node.outputs:
             if port.type == "biosphere" or not bool(port.isProduct):
                 continue
@@ -779,6 +869,7 @@ def _build_product_result_view_from_graph(
                 or port.flow_name_en
                 or ""
             )
+            conversion, scale = product_factors_by_port_id.get(product_port_id, (1.0, 1.0))
             products_by_process.setdefault(process_uuid, []).append(
                 {
                     "product_key": product_key,
@@ -796,7 +887,8 @@ def _build_product_result_view_from_graph(
                     "unit_group_switch": dict(port.unitGroupSwitch or {}),
                     "unit_semantics": unit_semantics,
                     "flow_uuid": product_flow_uuid,
-                    "product_conversion_factor": product_conversion_factor_by_port_id.get(product_port_id, 1.0),
+                    "product_conversion_factor": conversion,
+                    "allocation_scale": scale,
                 }
             )
 
@@ -822,8 +914,8 @@ def _build_product_result_view_from_graph(
                     "product_name_zh": item["product_name_zh"],
                     "product_name_en": item["product_name_en"],
                     "is_reference_product": bool(item["is_reference_product"]),
-                    "product_conversion_factor": item.get("product_conversion_factor", 1.0),
-                    "allocation_scale": 1.0 / float(item.get("product_conversion_factor") or 1.0),
+                    "product_conversion_factor": item["product_conversion_factor"],
+                    "allocation_scale": item["allocation_scale"],
                 }
             )
             unit_semantics = item.get("unit_semantics") or {}
@@ -856,8 +948,7 @@ def _build_product_result_view_from_graph(
                 for idx, positions in enumerate(process_positions):
                     source_value = row[idx] if idx < len(row) else None
                     for pos in positions:
-                        conversion_factor = float(product_result_index[pos].get("product_conversion_factor") or 1.0)
-                        scale = 1.0 / conversion_factor if conversion_factor > 0 else 1.0
+                        scale = product_result_index[pos]["allocation_scale"]
                         try:
                             expanded_row.append(float(source_value) * scale)
                         except (TypeError, ValueError):
@@ -869,8 +960,7 @@ def _build_product_result_view_from_graph(
             for idx, positions in enumerate(process_positions):
                 source_value = values[idx] if idx < len(values) else None
                 for pos in positions:
-                    conversion_factor = float(product_result_index[pos].get("product_conversion_factor") or 1.0)
-                    scale = 1.0 / conversion_factor if conversion_factor > 0 else 1.0
+                    scale = product_result_index[pos]["allocation_scale"]
                     try:
                         expanded_values.append(float(source_value) * scale)
                     except (TypeError, ValueError):
@@ -878,6 +968,126 @@ def _build_product_result_view_from_graph(
             product_values = expanded_values
 
     return product_result_index, product_unit_map, product_values
+
+
+@lru_cache(maxsize=2)
+def _ef_index_classes(path: Path, modified_ns: int) -> dict[str, str]:
+    """Read explicit EF inventory classes from the reference index, keyed by exact UUID."""
+    classes = {}
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        for row in csv.DictReader(handle, delimiter=";"):
+            uuid = (row.get("FlowUUID") or "").strip()
+            description = (row.get("FlowName") or "").rpartition("(")[2]
+            fields = description.rstrip(")").split(",")
+            if uuid and len(fields) >= 3:
+                category = fields[2].strip().casefold()
+                if category.startswith("emissions to "):
+                    classes[uuid] = "emissions"
+                elif category.startswith("resources from "):
+                    classes[uuid] = "resources"
+    return classes
+
+
+def _resolve_foreground_classes(db: Session, elementary_ids: set[str]) -> dict[str, str]:
+    if not elementary_ids:
+        return {}
+    classes = {uuid: (value or "").strip() for uuid, value in db.query(
+        FlowRecord.flow_uuid, FlowRecord.compartment
+    ).filter(FlowRecord.flow_uuid.in_(elementary_ids))}
+    # Older local catalogs can lack the class even for a registered EF flow.
+    missing = {uuid for uuid in elementary_ids if not classes.get(uuid)}
+    for directory in (Path(settings.nebula_lca_ef31_dir), WORKSPACE_ROOT / "nebula-lca-solver/data/EF3.1-public"):
+        path = directory / "flow_index.csv"
+        if missing and path.is_file():
+            index = _ef_index_classes(path, path.stat().st_mtime_ns)
+            classes.update({uuid: index[uuid] for uuid in missing.intersection(index)})
+            missing.difference_update(index)
+    for uuid in sorted(elementary_ids):
+        value = classes.get(uuid, "")
+        if not value or _foreground_elementary_amount(1, "input", value) is None:
+            code = "ELEMENTARY_FLOW_CLASSIFICATION_UNKNOWN" if value else "ELEMENTARY_FLOW_CLASSIFICATION_MISSING"
+            raise HTTPException(status_code=422, detail={
+                "code": code, "flow_uuid": uuid, "compartment": value,
+                "message": f"Missing or unrecognized elementary flow classification: {uuid}",
+            })
+    return classes
+
+
+def _foreground_elementary_amount(amount: float, direction: str, compartment: str | None) -> float | None:
+    """Apply the direction convention only for recognized elementary classes."""
+    path = re.split(r"[;,/]", (compartment or "").casefold(), maxsplit=2)
+    head = path[0].strip()
+    if direction not in {"input", "output"}:
+        return amount
+    land_class = path[1].strip() if head == "land use" and len(path) > 1 else head
+    if land_class in {"land occupation", "land transformation"}:
+        return -amount if direction == "input" else amount
+    if head in {"resource", "resources", "natural resource", "natural resources", "natural_resources"}:
+        return abs(amount) if direction == "input" else -abs(amount)
+    if head in {"air", "water", "soil", "emission", "emissions", "inventory indicator", "inventory_indicator"}:
+        return -abs(amount) if direction == "input" else abs(amount)
+    return None
+
+
+def _catalog_elementary_ports(db: Session, nodes: list[dict]) -> set[tuple[str, str]]:
+    """Validate exchange identity against the local catalog, never a client sign flag."""
+    candidates = []
+    for node in nodes:
+        if node.get("node_kind") != "unit_process" or not node.get("process_uuid"):
+            continue
+        for bucket in ("inputs", "outputs", "emissions"):
+            for port in node.get(bucket) or []:
+                if port.get("type") != "biosphere" or is_generated_carbon_release(port):
+                    continue
+                ids = elementary_source_ids(port.get("metadata") or {})
+                if ids:
+                    candidates.append((node, port, ids))
+    if not candidates:
+        return set()
+    process_ids = {node["process_uuid"] for node, _, _ in candidates}
+    sources = {}
+    for process_id, payload in db.query(ReferenceProcess.process_uuid, ReferenceProcess.process_json).filter(
+        ReferenceProcess.process_uuid.in_(process_ids)
+    ):
+        for exchange in (payload or {}).get("exchanges") or []:
+            if not isinstance(exchange, dict):
+                continue
+            direction = str(exchange.get("direction") or "").strip().lower()
+            identity = (process_id, exchange.get("flow_uuid"), direction)
+            sources.setdefault(identity, []).append(elementary_source_ids(exchange))
+    # Re-export renumbers dataset exchanges. The package's original port ID
+    # bridges that renumbering for ports which already carry catalog provenance.
+    return {
+        (node["id"], port["id"]) for node, port, ids in candidates
+        if any(source_ids.get("source_exchange_id") == port["id"] or ids.items() <= source_ids.items()
+               for source_ids in sources.get((node["process_uuid"], port["flowUuid"], port["direction"]), ()))
+    }
+
+
+def _waste_treatment_unit_ratio(
+    source_port: dict,
+    target_port: dict,
+    unit_factors: dict[tuple[str, str], float],
+    reference_units: dict[str, str],
+    unit_group_identities: dict[str, str],
+) -> float | None:
+    source_unit = str(source_port.get("unit") or "").strip()
+    target_unit = str(target_port.get("unit") or "").strip()
+    source_group = source_port.get("unitGroup") or ""
+    target_group = target_port.get("unitGroup") or ""
+    if not source_unit or not target_unit:
+        return None
+    groups_match = _same_group_identity(source_group, target_group, unit_group_identities)
+    if source_unit == target_unit and (groups_match or not source_group or not target_group):
+        return 1.0
+    if not groups_match or source_port["flowUuid"] != target_port["flowUuid"]:
+        return None
+    source_factor = _unit_factor(unit_factors, reference_units, source_group, source_unit)
+    target_factor = _unit_factor(unit_factors, reference_units, target_group, target_unit)
+    if not all(factor is not None and isfinite(factor) and factor > 0 for factor in (source_factor, target_factor)):
+        return None
+    ratio = source_factor / target_factor
+    return ratio if isfinite(ratio) and ratio > 0 else None
 
 
 def _graph_with_solver_unit_defaults(
@@ -913,11 +1123,24 @@ def _graph_with_solver_unit_defaults(
                         port["allocationWeight"] = float(allocation.weights[port_id])
                         port["allocationWeightUnitGroup"] = str(port.get("unitGroup") or "")
 
-    normalized_amount_by_node_and_port: dict[tuple[str, str], float] = {}
+    normalized_ports: dict[tuple[str, str], dict] = {}
+    ports_by_key: dict[tuple[str, str], dict] = {}
+    missing_unit_ports: set[tuple[str, str]] = set()
+    port_unit_factors: dict[tuple[str, str], float] = {}
+    elementary_ids = {
+        port.flowUuid for node in graph.nodes if node.node_kind != "lci_dataset"
+        for port in [*node.inputs, *node.outputs, *node.emissions] if port.type == "biosphere"
+    }
+    compartments = _resolve_foreground_classes(db, elementary_ids)
+    catalog_ports = _catalog_elementary_ports(db, graph_dict["nodes"])
     for node in graph_dict.get("nodes", []) or []:
         node_id = str(node.get("id") or "")
         for bucket in ("inputs", "outputs", "emissions"):
             for port in node.get(bucket, []) or []:
+                port_key = (node_id, str(port.get("id") or ""))
+                ports_by_key[port_key] = port
+                if not str(port.get("unit") or "").strip():
+                    missing_unit_ports.add(port_key)
                 sem = resolve_flow_port_unit_semantics(
                     db,
                     port,
@@ -931,6 +1154,15 @@ def _graph_with_solver_unit_defaults(
                 default_amount = float(sem.amount_in_flow_default_unit)
                 ratio = default_amount / current_amount if current_amount else 1.0
                 port["amount"] = default_amount
+                # Background vectors carry signed inventory values already.
+                if node.get("node_kind") != "lci_dataset" and port.get("type") == "biosphere":
+                    direction = "output" if is_generated_carbon_release(port) else port.get("direction")
+                    compartment = compartments[port["flowUuid"]]
+                    if port_key in catalog_ports:
+                        # Source corrections are signed quantities in the declared direction.
+                        port["amount"] = default_amount * _foreground_elementary_amount(1.0, direction, compartment)
+                    else:
+                        port["amount"] = _foreground_elementary_amount(default_amount, direction, compartment)
                 if bucket == "outputs" and port.get("externalSaleAmount") is not None:
                     try:
                         port["externalSaleAmount"] = float(port.get("externalSaleAmount") or 0.0) * ratio
@@ -938,7 +1170,9 @@ def _graph_with_solver_unit_defaults(
                         port["externalSaleAmount"] = 0.0
                 port["unit"] = sem.flow_default_unit
                 port["unitGroup"] = sem.flow_default_unit_group
-                normalized_amount_by_node_and_port[(node_id, str(port.get("id") or ""))] = default_amount
+                normalized_ports[port_key] = port
+                factor = sem.result_factor_to_flow_default_unit
+                port_unit_factors[port_key] = 1.0 / factor if factor else ratio
 
     node_modes = {str(node.get("id") or ""): node.get("mode") for node in graph_dict.get("nodes", [])}
     for edge in graph_dict.get("exchanges", []) or []:
@@ -948,17 +1182,87 @@ def _graph_with_solver_unit_defaults(
             edge.setdefault("consumerAmount", edge.get("amount", 0.0))
         target_port_id = _resolve_edge_port_id(edge.get("targetHandle") or edge.get("target_port_id") or edge.get("targetPortId"), "in")
         source_port_id = _resolve_edge_port_id(edge.get("sourceHandle") or edge.get("source_port_id") or edge.get("sourcePortId"), "out")
-        target_amount = normalized_amount_by_node_and_port.get((str(edge.get("toNode") or ""), str(target_port_id or "")))
-        source_amount = normalized_amount_by_node_and_port.get((str(edge.get("fromNode") or ""), str(source_port_id or "")))
-        if target_amount is not None:
-            link_factor = float(edge.get("intermediateFlowLinkFactor") or edge.get("intermediate_flow_link_factor") or 1.0)
-            effective_consumer_amount = float(target_amount) * link_factor
+        target_key = (str(edge.get("toNode") or ""), str(target_port_id or ""))
+        target_port = normalized_ports.get(target_key, {})
+        source_key = (str(edge.get("fromNode") or ""), str(source_port_id or ""))
+        source_port = normalized_ports.get(source_key, {})
+        target_amount = target_port.get("amount")
+        source_amount = source_port.get("amount")
+        link_factor = edge.get("intermediateFlowLinkFactor") or edge.get("intermediate_flow_link_factor")
+        raw_source = ports_by_key.get(source_key)
+        raw_target = ports_by_key.get(target_key)
+        is_waste_treatment = (
+            raw_source is not None and raw_target is not None
+            and raw_target.get("isProduct") and not raw_source.get("isProduct")
+        )
+        is_dual = edge.get("quantityMode") == "dual"
+        if is_waste_treatment:
+            # The treated amount comes from the generating process. The treatment
+            # input amount describes a reference batch of the treatment service.
+            unit_ratio = _waste_treatment_unit_ratio(
+                source_port, target_port, unit_factor_by_group_and_name,
+                reference_unit_by_group, unit_group_identity_by_name,
+            )
+            solver_amount = None
+            if unit_ratio is not None and source_key not in missing_unit_ports and target_key not in missing_unit_ports:
+                route_amount = edge.get("providerAmount") if is_dual else edge.get("amount")
+                source_quantity = (
+                    source_amount if route_amount is None or (not is_dual and route_amount == 0)
+                    else float(route_amount) * port_unit_factors[source_key]
+                )
+                solver_amount = source_quantity * unit_ratio
+            if solver_amount is None or not isfinite(solver_amount):
+                raise HTTPException(status_code=400, detail={
+                    "code": "WASTE_TREATMENT_UNIT_CONVERSION_REQUIRED",
+                    "message": "Waste quantity must be convertible to the treatment process reference unit.",
+                    "edge_id": edge.get("id"),
+                    "source_port_id": source_port_id, "target_port_id": target_port_id,
+                    "source_unit": raw_source.get("unit"), "target_unit": raw_target.get("unit"),
+                })
+            target_unit = target_port["unit"]
+            edge.update(unit=target_unit, provider_unit=target_unit, consumer_unit=target_unit,
+                        providerAmount=solver_amount)
+            if is_dual:
+                edge["consumerAmount"] = float(edge["consumerAmount"]) * port_unit_factors[target_key]
+            else:
+                edge.update(amount=solver_amount, consumerAmount=solver_amount)
+            continue
+        elif target_amount is not None:
+            effective_consumer_amount = float(target_amount) * float(link_factor or 1.0)
             edge["amount"] = effective_consumer_amount
             edge["consumerAmount"] = effective_consumer_amount
             if str(edge.get("quantityMode") or "") == "single":
                 edge["providerAmount"] = effective_consumer_amount
-        if source_amount is not None and str(edge.get("quantityMode") or "") == "dual":
+        if source_amount is not None and is_dual:
             edge["providerAmount"] = float(source_amount)
+
+        # Legacy unversioned ports keep their saved units. Translate the demand
+        # at the link, where both units are known, without changing either port.
+        source_unit = source_port.get("unit")
+        target_unit = target_port.get("unit")
+        unit_group = source_port.get("unitGroup")
+        # After conversion the solver must use the demand, not the supplier's
+        # entire batch just because the original display units differed.
+        if (source_unit and source_unit == target_unit and link_factor is None
+                and source_port.get("flowUuid") == target_port.get("flowUuid")
+                and (edge.get("provider_unit") or edge.get("consumer_unit"))):
+            edge.update(unit=target_unit, provider_unit=source_unit, consumer_unit=target_unit)
+        if (
+            target_amount is not None
+            and source_port.get("isProduct")
+            and source_port.get("flowUuid")
+            and source_port["flowUuid"] == target_port.get("flowUuid")
+            and unit_group and unit_group == target_port.get("unitGroup")
+            and source_unit and target_unit and source_unit != target_unit
+            and link_factor is None
+        ):
+            source_factor = unit_factor_by_group_and_name.get((unit_group, source_unit))
+            target_factor = unit_factor_by_group_and_name.get((unit_group, target_unit))
+            if source_factor and source_factor > 0 and target_factor and target_factor > 0:
+                edge["quantityMode"] = "dual"
+                edge["provider_unit"] = source_unit
+                edge["consumer_unit"] = target_unit
+                edge["providerAmount"] = float(target_amount) * target_factor / source_factor
 
     return HybridGraph.model_validate(graph_dict)
 
@@ -2134,7 +2438,7 @@ def _has_ecoinvent_lcia_content(graph: HybridGraph, db: Session) -> bool:
     biosphere_uuids: set[str] = set()
     process_uuids: set[str] = set()
     for node in (graph.nodes or []):
-        if node.node_kind == "lci_dataset":
+        if node.node_kind == "lci_dataset" and not has_embedded_lci_vector(node):
             process_uuid = str(node.process_uuid or "").strip()
             if process_uuid and not process_uuid.startswith("lci_"):
                 process_uuids.add(process_uuid)
@@ -2162,7 +2466,10 @@ def _has_ecoinvent_lcia_content(graph: HybridGraph, db: Session) -> bool:
             for process_json, source_file in rows
         ):
             return True
-        if db.query(LciProcessVector.process_uuid).filter(LciProcessVector.process_uuid.in_(process_uuids)).first():
+        # Tiangong sync also stores compressed LCI vectors. Keep the legacy
+        # runtime requirement for unlabelled vectors and other sources.
+        sources = db.query(LciProcessVector.source).filter(LciProcessVector.process_uuid.in_(process_uuids))
+        if any(str(source or "").strip().casefold() != "tiangong" for (source,) in sources):
             return True
 
     return False
@@ -2598,17 +2905,16 @@ def _matrix_rank_and_determinant(matrix: list[list[float]], tol: float = 1e-12) 
 
 
 def _build_snapshot_matrix(snapshot: dict) -> dict:
-    processes = snapshot.get("processes") if isinstance(snapshot, dict) else []
-    exchanges = snapshot.get("exchanges") if isinstance(snapshot, dict) else []
-    links = snapshot.get("links") if isinstance(snapshot, dict) else []
-    process_rows = [p for p in processes if isinstance(p, dict)]
-    exchange_rows = [e for e in exchanges if isinstance(e, dict)]
-    link_rows = [l for l in links if isinstance(l, dict)]
+    process_rows = [p for p in snapshot.get("processes") or [] if isinstance(p, dict)]
+    exchange_rows = [e for e in snapshot.get("exchanges") or [] if isinstance(e, dict)]
 
     process_ids = [str(p.get("process_uuid") or "") for p in process_rows]
     idx = {pid: i for i, pid in enumerate(process_ids) if pid}
     n = len(process_ids)
-    a = [[0.0 for _ in range(n)] for _ in range(n)]
+    technosphere = build_tiangong_technosphere(snapshot)
+    i_minus_a = [[0.0 for _ in range(n)] for _ in range(n)]
+    for entry in technosphere["data"]:
+        i_minus_a[idx[entry["row"]]][idx[entry["col"]]] = float(entry["value"])
 
     exchange_by_id = {str(e.get("exchange_id") or ""): e for e in exchange_rows}
     ref_amount_by_process: dict[str, float] = {}
@@ -2620,27 +2926,13 @@ def _build_snapshot_matrix(snapshot: dict) -> dict:
         ref_exchange = exchange_by_id.get(ref_exchange_id)
         ref_amount_by_process[pid] = float((ref_exchange or {}).get("amount") or 0.0)
 
-    for link in link_rows:
-        provider = str(link.get("provider_process_uuid") or "")
-        consumer = str(link.get("consumer_process_uuid") or "")
-        if provider not in idx or consumer not in idx:
-            continue
-        denom = ref_amount_by_process.get(consumer, 0.0)
-        if denom <= 1e-12:
-            continue
-        amount = float(link.get("consumer_amount") or link.get("amount") or 0.0)
-        if amount == 0.0:
-            continue
-        a[idx[provider]][idx[consumer]] += amount / denom
-
-    i_minus_a = [[(1.0 if i == j else 0.0) - a[i][j] for j in range(n)] for i in range(n)]
     rank, det = _matrix_rank_and_determinant(i_minus_a)
     invertible = rank == n and abs(det) > 1e-12
 
     non_zero_entries: list[dict] = []
     for i in range(n):
         for j in range(n):
-            value = a[i][j]
+            value = (1.0 if i == j else 0.0) - i_minus_a[i][j]
             if abs(value) <= 1e-12:
                 continue
             non_zero_entries.append(
@@ -2654,12 +2946,8 @@ def _build_snapshot_matrix(snapshot: dict) -> dict:
             )
 
     adjacency: dict[str, set[str]] = {}
-    for link in link_rows:
-        provider = str(link.get("provider_process_uuid") or "")
-        consumer = str(link.get("consumer_process_uuid") or "")
-        if not provider or not consumer:
-            continue
-        adjacency.setdefault(provider, set()).add(consumer)
+    for entry in non_zero_entries:
+        adjacency.setdefault(entry["provider_process_uuid"], set()).add(entry["consumer_process_uuid"])
 
     suspect_cycles: list[list[str]] = []
     visited: set[str] = set()
@@ -2693,9 +2981,10 @@ def _build_snapshot_matrix(snapshot: dict) -> dict:
         "unresolved_provider_cycle": 0,
     }
     for i, pid in enumerate(process_ids):
-        if abs(a[i][i]) > 1e-12:
+        self_dependency = 1.0 - i_minus_a[i][i]
+        if abs(self_dependency) > 1e-12:
             reason_counts["self_dependency"] += 1
-            evidences.append({"category": "self_dependency", "process_uuid": pid, "value": a[i][i]})
+            evidences.append({"category": "self_dependency", "process_uuid": pid, "value": self_dependency})
     for pid, ref_amount in ref_amount_by_process.items():
         if ref_amount <= 1e-12:
             reason_counts["zero_reference"] += 1
@@ -2711,7 +3000,7 @@ def _build_snapshot_matrix(snapshot: dict) -> dict:
     if len([item for item in ref_exchange_ids if item]) != len(set([item for item in ref_exchange_ids if item])):
         reason_counts["duplicate_reference_flow"] += 1
         evidences.append({"category": "duplicate_reference_flow", "reference_exchange_ids": ref_exchange_ids})
-    if suspect_cycles:
+    if suspect_cycles and not invertible:
         reason_counts["unresolved_provider_cycle"] += len(suspect_cycles)
         for cycle in suspect_cycles:
             evidences.append({"category": "unresolved_provider_cycle", "cycle": cycle})
@@ -3671,6 +3960,7 @@ def create_model(payload: ModelCreateRequest, db: Session = Depends(get_db)) -> 
             },
         )
 
+    bind_linked_inventory(db, payload.graph)
     normalized_graph = _normalize_graph_json_for_storage(payload.graph.model_dump(mode="python"))
     slim_graph = _slim_graph_for_storage(normalized_graph)
     graph_hash = _compute_graph_hash_from_slim_graph(slim_graph)
@@ -4346,7 +4636,7 @@ def run_solver_and_persist(
             })
     flow_type_by_uuid = _solver_flow_type_by_uuid_cached(db)
     flow_source_by_uuid = _solver_flow_source_by_uuid_cached(db)
-    integrity_issues = collect_unlinked_positive_technosphere_inputs(payload.graph)
+    integrity_issues = collect_unlinked_positive_technosphere_inputs(payload.graph, flow_type_by_uuid=flow_type_by_uuid)
 
     compact_normalized_graph = _graph_with_solver_unit_defaults(
         db=db,
@@ -4513,6 +4803,8 @@ def run_solver_and_persist(
             flow_source_by_uuid=flow_source_by_uuid,
             lcia_methods=payload.lcia_methods,
         )
+    except LinAlgError:
+        raise
     except Exception as exc:
         try:
             debug_dir = Path(__file__).resolve().parent.parent / "tmp"
@@ -4604,12 +4896,16 @@ def run_solver_and_persist(
 @app.post("/api/model/run", response_model=RunResponse)
 @app.post("/model/run", response_model=RunResponse)
 def run_model(payload: RunRequest, db: Session = Depends(get_db)) -> RunResponse:
+    payload = _bind_run_version(payload, db)
     repair_legacy_intermediate_flow_links(db, payload.graph)
+    unit_factors, _ = build_unit_reference_maps(db)
     validate_graph_contract(
         payload.graph,
         require_non_empty=False,
         allow_pts_nodes=True,
+        require_complete_quantities=True,
         require_balanced_conservation=True,
+        unit_factors=unit_factors,
     )
     validate_graph_intermediate_flow_links(db, payload.graph)
     validate_graph_flow_type_contract(payload.graph, db=db, stage="run_model")
@@ -4730,7 +5026,9 @@ def run_model(payload: RunRequest, db: Session = Depends(get_db)) -> RunResponse
                 effective_payload.graph,
                 require_non_empty=False,
                 allow_pts_nodes=True,
+                require_complete_quantities=True,
                 require_balanced_conservation=True,
+                unit_factors=unit_factors,
             )
 
         flow_default_unit_violations = collect_flow_default_unit_conversion_violations(effective_payload.graph, db)
@@ -4745,6 +5043,17 @@ def run_model(payload: RunRequest, db: Session = Depends(get_db)) -> RunResponse
             )
         raise_for_multi_product_unit_group_violations(effective_payload.graph)
         status, run_id, solved, tiangong_like = run_solver_and_persist(payload=effective_payload, db=db)
+    except InventoryIntegrityError:
+        raise
+    except InventoryUnitError as exc:
+        raise HTTPException(status_code=422, detail={
+            "code": "LCI_INVENTORY_UNIT_MISMATCH", "message": str(exc),
+        }) from exc
+    except LinAlgError as exc:
+        raise HTTPException(status_code=422, detail={
+            "code": "TECHNOSPHERE_MATRIX_SINGULAR",
+            "message": "技术矩阵不可逆，无法计算。请检查回用连接和交换量，并确认目标产品有净产出。",
+        }) from exc
     except HTTPException:
         raise
     except Exception as exc:

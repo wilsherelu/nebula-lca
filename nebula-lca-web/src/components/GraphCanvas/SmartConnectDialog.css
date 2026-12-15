@@ -1,0 +1,72 @@
+.smart-connect {
+  width: min(680px, calc(100vw - 32px));
+  max-height: min(740px, calc(100dvh - 32px));
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid #c8d9df;
+  border-radius: 14px;
+  background: #fff;
+  color: #153039;
+  box-shadow: 0 18px 50px #142f3f39;
+}
+
+.smart-connect[open] { display: flex; flex-direction: column; }
+.smart-connect::backdrop { background: #0f283a74; }
+.smart-connect__header, .smart-connect__body, .smart-connect__footer { padding: 16px 20px; }
+.smart-connect__header { border-bottom: 1px solid #dce8ed; }
+.smart-connect h2 { margin: 0 0 6px; font-size: 19px; }
+.smart-connect p { margin: 0; color: #4a626d; font-size: 14px; line-height: 1.5; }
+.smart-connect__body { flex: 1; min-height: 72px; overflow: auto; }
+.smart-connect ul { margin: 0; padding: 0; list-style: none; }
+
+.smart-connect__suggestions > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 0;
+  border-bottom: 1px solid #e3ecef;
+}
+
+.smart-connect__suggestions > li:first-child { padding-top: 0; }
+.smart-connect__suggestions li div, .smart-connect__failures li { display: grid; gap: 3px; overflow-wrap: anywhere; }
+.smart-connect li strong { font-size: 14px; }
+.smart-connect li span { color: #4a626d; font-size: 13px; }
+.smart-connect__failures { margin-top: 14px; color: #2d4958; }
+.smart-connect__failures summary { width: fit-content; cursor: pointer; font-size: 14px; font-weight: 600; }
+.smart-connect__failures li { padding: 8px 0; }
+
+.smart-connect__footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  border-top: 1px solid #dce8ed;
+  background: #f7fafb;
+}
+
+.smart-connect__footer p { flex: 1 0 160px; }
+.smart-connect button {
+  min-height: 34px;
+  padding: 5px 12px;
+  border: 1px solid #b8cdd5;
+  border-radius: 7px;
+  background: #fff;
+  color: #193943;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.smart-connect button:hover:not(:disabled) { background: #eaf4f5; }
+.smart-connect button:focus-visible, .smart-connect summary:focus-visible { outline: 2px solid #087269; outline-offset: 2px; }
+.smart-connect button.smart-connect__primary { border-color: #08675e; background: #08675e; color: #fff; }
+.smart-connect button.smart-connect__primary:hover:not(:disabled) { background: #03544d; }
+.smart-connect button:disabled { opacity: .55; cursor: default; }
+
+@media (max-width: 500px) {
+  .smart-connect__header, .smart-connect__body, .smart-connect__footer { padding: 14px; }
+  .smart-connect__suggestions > li { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
+  .smart-connect__suggestions > li button { grid-column: 2; justify-self: end; }
+}

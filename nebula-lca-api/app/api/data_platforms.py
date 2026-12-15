@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..lci_vector_codec import pack_lci_vector
+from ..lci_vector_codec import pack_lci_vector, sum_lci_exchanges
 from ..models import (
     DataPlatformAccount,
     DataPlatformAccountSession,
@@ -1166,8 +1166,9 @@ def _upsert_lci_vector(db: Session, *, account: DataPlatformAccount, process_uui
         amounts.append(float(raw.get("amount") or 0.0))
     if not flow_key_ids:
         return False
-    pairs = sorted(zip(flow_key_ids, amounts), key=lambda pair: pair[0])
-    packed = pack_lci_vector([pair[0] for pair in pairs], [pair[1] for pair in pairs])
+    totals = sum_lci_exchanges(flow_key_ids, amounts)
+    keys = sorted(totals)
+    packed = pack_lci_vector(keys, [totals[key] for key in keys])
     row = db.get(LciProcessVector, process_uuid)
     if row is None:
         row = LciProcessVector(

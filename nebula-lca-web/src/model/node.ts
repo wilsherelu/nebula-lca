@@ -5,6 +5,12 @@ export type LciRole = "provider" | "waste_sink";
 export type ProcessMode = "balanced" | "normalized";
 export type AllocationBasisMethod = "manual_factor" | "quantity" | "density" | "heating_value" | "custom_conversion";
 
+export function usesManualAllocation(port: Pick<FlowPort, "allocationBasis" | "allocationFactor">): boolean {
+  // Quantity allocation also stores the last preview. Only legacy ports lack a method.
+  const method = port.allocationBasis?.method;
+  return method ? method === "manual_factor" : port.allocationFactor != null;
+}
+
 export type AllocationBasis = {
   method: AllocationBasisMethod;
   propertyType?: string;
@@ -66,6 +72,7 @@ export type IntermediateFlowLink = {
 
 export type FlowPort = {
   id: string;
+  metadata?: Record<string, unknown> | null;
   legacyPortId?: string;
   flowUuid: string;
   flowSourceNamespace?: string;

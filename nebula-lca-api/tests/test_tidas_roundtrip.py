@@ -3,11 +3,12 @@
 Covers:
 1. Single-process TIDAS export preview and ZIP structure.
 2. PTS / ecoinvent source-space export blocking.
-3. A skipped round-trip placeholder until TIDAS import helpers are restored.
+3. Recalculation of the project created by the TIDAS import endpoint.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import zipfile
@@ -27,6 +28,8 @@ from app.models import (
     DebugDiagnostic,
 )
 from app.services.catalog_cache import invalidate_management_caches
+from app.tidas_export import _build_lifecycle_process_connections
+from project_case_runner import _indicator_index_by_category, solver_server
 
 
 @pytest.fixture(autouse=True)
@@ -764,11 +767,27 @@ class TestTidasExport:
             assert len(connected) == 1
             output_exchange = connected[0]["connections"]["outputExchange"]
             assert output_exchange["@flowUUID"] == CHEMICAL_A_UUID
+            assert output_exchange["@version"] == "01.01.000"
+            assert output_exchange["@id"] == "0"
             assert output_exchange["downstreamProcess"] == {
                 "@id": "1",
                 "@flowUUID": CHEMICAL_A_UUID,
+                "@exchangeID": "0",
+                "@version": "01.01.000",
             }
             assert "connections" not in instances[1]
+            canvas = model_data["json_tg"]["xflow"]
+            edge, = canvas["edges"]
+            assert edge["source"] == {"cell": "np-a", "port": "out-product"}
+            assert edge["target"] == {"cell": "np-b", "port": "in-product"}
+            assert edge["data"]["connection"]["outputExchange"]["@flowUUID"] == CHEMICAL_A_UUID
+            supplier, consumer = canvas["nodes"]
+            for cell, instance in zip((supplier, consumer), instances):
+                assert cell["data"]["id"] == instance["referenceToProcess"]["@refObjectId"]
+                assert cell["data"]["version"] == instance["referenceToProcess"]["@version"]
+            output, = supplier["ports"]["items"]
+            assert output["data"]["exchangeInternalId"] == "0"
+            assert output["data"]["quantitativeReference"] is True
         finally:
             db.close()
 
@@ -929,13 +948,18 @@ class TestTidasExport:
             output_exchanges = instances[0]["connections"]["outputExchange"]
             by_flow = {item["@flowUUID"]: item for item in output_exchanges}
             assert set(by_flow) == {CHEMICAL_A_UUID, "flow-chemical-b"}
+            assert by_flow[CHEMICAL_A_UUID]["@id"] == "0"
+            assert by_flow["flow-chemical-b"]["@id"] == "1"
+            assert all(item["@version"] == "01.01.000" for item in output_exchanges)
             assert by_flow[CHEMICAL_A_UUID]["downstreamProcess"] == [
-                {"@id": "1", "@flowUUID": CHEMICAL_A_UUID},
-                {"@id": "2", "@flowUUID": CHEMICAL_A_UUID},
+                {"@id": "1", "@flowUUID": CHEMICAL_A_UUID, "@exchangeID": "0", "@version": "01.01.000"},
+                {"@id": "2", "@flowUUID": CHEMICAL_A_UUID, "@exchangeID": "0", "@version": "01.01.000"},
             ]
             assert by_flow["flow-chemical-b"]["downstreamProcess"] == {
                 "@id": "2",
                 "@flowUUID": "flow-chemical-b",
+                "@exchangeID": "1",
+                "@version": "01.01.000",
             }
             assert "connections" not in instances[1]
             assert "connections" not in instances[2]
@@ -1198,24 +1222,371 @@ class TestTidasExportBlocking:
 
 # ── TIDAS Import Round-trip Tests ──────────────────────────────────────
 
+@pytest.mark.parametrize("bound_ports", [False, True], ids=["edge-identity", "port-identity"])
+def test_lifecycle_connection_exports_mapped_flow_at_both_ends(bound_ports):
+    instances = [
+        {"node_id": "provider", "process_uuid": "upstream", "internal_id": "0"},
+        {"node_id": "consumer", "process_uuid": "downstream", "internal_id": "1"},
+    ]
+    graph = {
+        "nodes": [
+            {"id": "provider", "outputs": [{"id": "supply", "flowUuid": "supplier-electricity"}]},
+            {"id": "consumer", "inputs": [{"id": "demand", "flowUuid": "purchased-electricity"}]},
+        ],
+        "exchanges": [{
+            "fromNode": "provider", "toNode": "consumer",
+            "sourceHandle": "out:supply", "targetHandle": "in:demand",
+            "flowUuid": "supplier-electricity",
+        }],
+    }
+    if not bound_ports:
+        graph["nodes"] = []
+        graph["exchanges"][0]["consumer_flow_uuid"] = "purchased-electricity"
+    result = _build_lifecycle_process_connections(graph, instances)
+    assert result["0"]["outputExchange"] == {
+        "@flowUUID": "supplier-electricity",
+        "@version": "01.01.000",
+        "downstreamProcess": {"@id": "1", "@flowUUID": "purchased-electricity", "@version": "01.01.000"},
+    }
+
+
+@pytest.mark.parametrize("mode", ["empty", "existing", "tampered"])
+def test_native_bundle_energy_units(mode):
+    from app.services.tidas_import_core import _parse_tidas_bundle_zip, _restore_bundle_unit_groups
+    from app.tidas_reference import build_tidas_unit_group_dataset, load_tidas_reference_seed
+
+    group = next(g for g in load_tidas_reference_seed()["unit_groups"] if g["name"] == "Units of energy")
+    dataset = build_tidas_unit_group_dataset(group)
+    if mode == "tampered":
+        units = dataset["unitGroupDataSet"]["unitGroupInformation"]["units"]["unit"]
+        next(u for u in units if u["name"] == "kWh")["meanValue"] = "99"
+    path = f"unitgroups/{group['uuid']}_01.01.000.json"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("bundle/manifest.json", json.dumps({
+            "format": "tiangong-tidas-package", "version": 2,
+            "entries": [{"table": "unitgroups", "id": group["uuid"], "version": "01.01.000", "file_path": path}],
+        }))
+        archive.writestr("bundle/" + path, json.dumps(dataset))
+        for subdir in ("flows", "processes"):
+            archive.writestr(f"bundle/{subdir}/rows.json", "[]")
+    verified = []
+    *_, errors = _parse_tidas_bundle_zip(source_name="energy.zip", raw_bytes=buf.getvalue(),
+                                         require_model_file=False, verified_unit_groups=verified)
+    assert not errors
+    with _db.SessionLocal() as db:
+        if mode == "existing":
+            db.add(UnitGroup(name=group["name"], reference_unit="kWh"))
+            db.flush()
+            db.add(UnitDefinition(unit_group=group["name"], unit_name="MJ", factor_to_reference=1 / 3.6))
+            db.commit()
+        _restore_bundle_unit_groups(db, verified)
+        if mode == "tampered":
+            assert db.get(UnitGroup, group["name"]) is None
+            return
+        factors = {row.unit_name: row.factor_to_reference for row in db.query(UnitDefinition).all()}
+        if mode == "existing":
+            assert factors == {"MJ": 1 / 3.6}
+            assert db.get(UnitGroup, group["name"]).reference_unit == "kWh"
+        else:
+            assert factors["kWh"] / factors["MJ"] == pytest.approx(3.6)
+            db.rollback()
+            assert db.get(UnitGroup, group["name"]) is None
+
+
+@pytest.mark.parametrize("route", ["bundle", "models"])
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("missing_instance", [False, True])
+def test_preview_and_import_reject_broken_canvas_connection(client, route, strict, missing_instance):
+    model = {
+        "lifeCycleModelDataSet": {"lifeCycleModelInformation": {
+            "dataSetInformation": {"common:UUID": "bad-link", "name": "Unresolved supplier"},
+        }},
+        "json_tg": {"xflow": {
+            "nodes": [{"id": "consumer", "data": {"id": "plant"}}],
+            "edges": [{"id": "broken", "source": {"cell": "missing"}, "target": {"cell": "consumer"}}],
+        }},
+    }
+    if missing_instance:
+        # Even an unconnected node must not disappear or create an empty project.
+        model["json_tg"]["xflow"] = {
+            "nodes": [{"id": "new-node", "data": {"id": "missing-process"}}], "edges": [],
+        }
+    upload = ("model.json", json.dumps(model).encode(), "application/json")
+    if route == "bundle":
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            path = "lifecyclemodels/bad.json"
+            archive.writestr("manifest.json", json.dumps({
+                "format": "tiangong-tidas-package", "version": 2,
+                "entries": [{"table": "lifecyclemodels", "file_path": path}],
+            }))
+            archive.writestr(path, upload[1])
+            archive.writestr("flows/product.json", json.dumps({"uuid": "product", "name": "Product"}))
+            archive.writestr("processes/plant.json", json.dumps({"process_uuid": "plant", "exchanges": []}))
+        upload = ("test.zip", buf.getvalue(), "application/zip")
+    for preview in (True, False):
+        response = client.post(
+            f"/api/import/tidas/{route}", files={"file": upload},
+            data={"dry_run": str(preview).lower(), "strict_mode": str(strict).lower()},
+        )
+        assert response.status_code == (400 if strict else 200), response.text
+        report = response.json()["detail"] if strict else response.json()
+        assert report["failed"] == 1
+        expected = "missing_process_reference: new-node" if missing_instance else "invalid_process_connection: broken"
+        assert expected in report["errors"][0]
+        with _db.SessionLocal() as db:
+            assert db.query(Model).count() == db.query(ModelVersion).count() == 0
+            if preview or strict:
+                assert db.query(FlowRecord).count() == db.query(ReferenceProcess).count() == 0
+
+
+def _build_nebula_project_zip(entries, graph, fields, *, corruption=None):
+    manifest = entries["manifest.json"]
+    manifest.update(
+        schema_version="nebula-tidas-project-extension.v1",
+        extensions=[{"schema": "nebula-tidas-project.v1", "path": "nebula/manifest.json"}],
+    )
+    reference = {
+        "node_id": "node-b", "port_id": "out-final", "flow_id": "flow-final",
+        "name": fields["reference_product"], "target_amount_lexical": "2.5", "unit": "kg",
+    }
+    entries.update({
+        "nebula/manifest.json": {"package": {"schema": "nebula-tidas-project.v1"}},
+        "nebula/model.json": {"name": "Frozen editable project", "functional_unit": fields["functional_unit"]},
+        "nebula/project.json": {"description": fields["description"]},
+        "nebula/product-definition.json": {"project_reference_product": reference},
+        "nebula/graph.json": graph,
+        "nebula/model-version.json": {},
+        "nebula/profile.json": {},
+        "nebula/background-associations.json": {},
+        "nebula/catalog/references.json": {},
+        "nebula/catalog/requirements.json": {},
+        "nebula/id-map-hints.json": {},
+    })
+    if corruption == "missing graph":
+        del entries["nebula/graph.json"]
+    if corruption == "different native graph":
+        entries["nebula/catalog/source-closures.json"] = {"schema_version": "nebula-tidas-source-closures.v1"}
+        model_entry = manifest["entries"][0]["file_path"]
+        entries[model_entry]["lifeCycleModelDataSet"]["nebula:model"] = {"graph": {"nodes": []}}
+    if corruption == "external background":
+        entries["nebula/background-associations.json"]["items"] = [{
+            "node_id": "node-b", "port_id": "in-intermediate",
+            "kind": "ecoinvent_background", "background_process_id": "unavailable-provider",
+        }]
+    bodies = {key: json.dumps(value).encode() for key, value in entries.items()}
+    if corruption != "missing checksums":
+        bodies["checksums.sha256"] = "".join(
+            f"{hashlib.sha256(body).hexdigest()}  {path}\n" for path, body in sorted(bodies.items())
+        ).encode()
+    if corruption == "changed bytes":
+        bodies["nebula/graph.json"] = b'{"nodes":[]}'
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path, body in bodies.items():
+            archive.writestr(path, body)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("layer", ["root", "dataset", "extension", "external background"])
+def test_import_tidas_embedded_graph_preserves_editable_model(client, layer, tmp_path):
+    case_dir = Path(__file__).parent / "fixtures/project_cases/chain_two_processes"
+    graph = json.loads((case_dir / "case.json").read_text(encoding="utf-8"))["graph"]
+    graph["nodes"][0]["position"] = {"x": 410, "y": 95}
+    for node in graph["nodes"]:
+        node["lci_role"] = ""
+        node["outputs"][0]["is_reference_product"] = True
+        for port in node["inputs"] + node["outputs"] + node["emissions"]:
+            port["type"] = "elementary_flow" if port["type"] == "biosphere" else "intermediate_flow"
+            port["showOnNode"] = None
+
+    model_path = "lifecyclemodels/imported-model.json"
+    dataset = {"lifeCycleModelInformation": {
+        "dataSetInformation": {"common:UUID": "imported-model", "name": "Synthetic TIDAS project"},
+    }}
+    model = {"lifeCycleModelDataSet": dataset}
+    project_fields = {
+        "functional_unit": graph["functionalUnit"],
+        "reference_product": "final product",
+        "system_boundary": "合成生产至出厂",
+        "time_representativeness": "2026",
+        "geography": "CN",
+        "description": "仅使用合成流",
+    }
+    if layer == "dataset":
+        dataset["lifeCycleModelInformation"]["dataSetInformation"]["json_tg"] = {"project_metadata": project_fields}
+    else:
+        model.update(project_fields)
+    entries = {
+        "manifest.json": {
+            "format": "tiangong-tidas-package", "version": 2,
+            "entries": [{"table": "lifecyclemodels", "file_path": model_path}],
+        },
+        model_path: model,
+    }
+    for node in graph["nodes"]:
+        path = f"processes/{node['process_uuid']}.json"
+        entries[path] = {"process_uuid": node["process_uuid"], "name": node["name"], "exchanges": []}
+        entries["manifest.json"]["entries"].append({"table": "processes", "file_path": path})
+    catalog = json.loads((case_dir / "seed_catalog.json").read_text(encoding="utf-8"))
+    for flow in catalog["flows"]:
+        path = f"flows/{flow['flow_uuid']}.json"
+        entries[path] = {**flow, "uuid": flow["flow_uuid"], "name": flow["flow_name"]}
+        entries["manifest.json"]["entries"].append({"table": "flows", "file_path": path})
+    package = tmp_path / f"synthetic-tidas-project-{layer}.zip"
+    if layer in {"extension", "external background"}:
+        model.pop("description")
+        model.pop("reference_product")
+        model.pop("functional_unit")
+        package.write_bytes(_build_nebula_project_zip(entries, graph, project_fields, corruption=layer))
+    else:
+        (dataset if layer == "dataset" else model)["nebula:model"] = {"graph": graph}
+        with zipfile.ZipFile(package, "w", zipfile.ZIP_DEFLATED) as archive:
+            for path, payload in entries.items():
+                archive.writestr(path, json.dumps(payload))
+    response = client.post(
+        "/api/import/tidas/bundle",
+        files={"file": (package.name, package.read_bytes(), "application/zip")},
+        data={"strict_mode": "true"},
+    )
+    if layer == "external background":
+        assert response.status_code == 400, response.text
+        assert "node-b/in-intermediate (unavailable-provider)" in response.json()["detail"]["errors"][0]
+        with _db.SessionLocal() as db:
+            assert db.query(Model).count() == db.query(ReferenceProcess).count() == db.query(FlowRecord).count() == 0
+        return
+    assert response.status_code == 200, response.text
+    report = response.json()
+    assert not report["errors"], report
+    (project,) = report["created_projects"]
+    project_info = client.get(f"/api/projects/{project['project_id']}").json()
+    assert {key: project_info[key] for key in project_fields} == project_fields
+    reopened = client.get(f"/api/projects/{project['project_id']}/versions/1")
+    assert reopened.status_code == 200, reopened.text
+    saved = reopened.json()["graph"]
+    if layer == "extension":
+        assert project_info["name"] == "Frozen editable project"
+        assert saved["metadata"]["project_preferences"]["target_product"] == {
+            "flow_uuid": "flow-final", "process_uuid": "proc-b", "quantity": 2.5,
+            "quantity_mode": "custom", "lock_to_functional_unit": False,
+        }
+    assert saved["functionalUnit"] == graph["functionalUnit"]
+    assert saved["metadata"]["node_positions"]["node-a"] == {"x": 410, "y": 95}
+    assert saved["nodes"][0]["reference_product_flow_uuid"] == "flow-intermediate"
+    assert saved["nodes"][1]["inputs"][0]["amount"] == 2.0
+    assert any(port["type"] == "biosphere" for port in saved["nodes"][1]["outputs"])
+    (edge,) = saved["exchanges"]
+    assert (edge["fromNode"], edge["toNode"], edge["flowUuid"], edge["amount"]) == (
+        "node-a", "node-b", "flow-intermediate", 2.0,
+    )
+
+    project_id = project["project_id"]
+    with solver_server(tmp_path), _db.SessionLocal() as db:
+        initial = _run_calculation(client, db, project_id, saved)["lci_result"]
+        climate = _indicator_index_by_category(initial["indicator_index"], "climate change")
+        product = initial["process_index"].index("proc-b")
+        assert initial["values"][climate][product] == pytest.approx(11.0)
+
+        saved["nodes"][1]["inputs"][0]["amount"] = 1.0
+        edge.update(amount=1.0, providerAmount=1.0, consumerAmount=1.0)
+        version = client.post(f"/api/projects/{project_id}/versions", json={"graph": saved})
+        assert version.status_code == 200, version.text
+        reloaded = client.get(f"/api/projects/{project_id}/versions/2")
+        assert reloaded.status_code == 200, reloaded.text
+        updated = _run_calculation(client, db, project_id, reloaded.json()["graph"])["lci_result"]
+        climate = _indicator_index_by_category(updated["indicator_index"], "climate change")
+        product = updated["process_index"].index("proc-b")
+        assert updated["values"][climate][product] == pytest.approx(8.0)
+
+
+@pytest.mark.parametrize(("corruption", "error"), [
+    ("missing graph", "missing nebula/graph.json"),
+    ("missing checksums", "missing checksums.sha256"),
+    ("changed bytes", "checksum mismatch: nebula/graph.json"),
+    ("different native graph", "TIDAS lifecycle graph differs from frozen Nebula graph"),
+    ("undeclared process", "dataset is not declared: processes/process.json"),
+])
+def test_nebula_project_zip_rejects_unverified_frozen_graph(client, corruption, error):
+    path = "lifecyclemodels/model.json"
+    process_path = "processes/process.json"
+    entries = [{"table": "lifecyclemodels", "file_path": path}]
+    if corruption != "undeclared process":
+        entries.append({"table": "processes", "file_path": process_path})
+    contents = _build_nebula_project_zip({
+        "manifest.json": {"format": "tiangong-tidas-package", "version": 2, "entries": entries},
+        path: {"lifeCycleModelDataSet": {}},
+        process_path: {"process_uuid": "process", "name": "Process", "exchanges": []},
+    }, {}, {"reference_product": "Test product", "functional_unit": "1 kg", "description": "Synthetic"},
+        corruption=corruption)
+    response = client.post("/api/import/tidas/bundle", files={"file": ("project.zip", contents, "application/zip")})
+    assert response.status_code == 400, response.text
+    assert any(error in message for message in response.json()["detail"]["errors"])
+    with _db.SessionLocal() as db:
+        assert db.query(Model).count() == db.query(ReferenceProcess).count() == 0
+
+
+@pytest.mark.parametrize("endpoint", ["bundle", "processes"])
+def test_import_native_tiangong_dataset_archive_without_manifest(client, endpoint):
+    model_id = "44444444-4444-4555-8666-777777777777"
+    version = "01.01.000"
+    process = {
+        "processDataSet": {
+            "processInformation": {
+                "dataSetInformation": {"common:UUID": TIANGONG_PROCESS_UUID, "name": {"baseName": "Native process"}},
+                "quantitativeReference": {"referenceToReferenceFlow": 0},
+            },
+            "exchanges": {"exchange": [{
+                "@dataSetInternalID": 0, "exchangeDirection": "Output", "meanAmount": 2, "unit": "kg",
+                "referenceToFlowDataSet": {"@refObjectId": CHEMICAL_A_UUID, "@version": version},
+            }]},
+        },
+    }
+    flow = {
+        "flowDataSet": {
+            "flowInformation": {
+                "dataSetInformation": {"common:UUID": CHEMICAL_A_UUID, "name": {"baseName": "Native product"}},
+            },
+            "modellingAndValidation": {"LCIMethod": {"typeOfDataSet": "Product flow"}},
+        },
+    }
+    model = {
+        "lifeCycleModelDataSet": {
+            "lifeCycleModelInformation": {
+                "dataSetInformation": {"common:UUID": model_id, "name": {"baseName": "Native model"}},
+                "quantitativeReference": {"referenceToReferenceProcess": 0},
+                "technology": {"processes": {"processInstance": {
+                    "@dataSetInternalID": 0, "referenceToProcess": {"@refObjectId": TIANGONG_PROCESS_UUID},
+                }}},
+            },
+        },
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(f"flows/{CHEMICAL_A_UUID}_{version}.json", json.dumps(flow))
+        archive.writestr(f"processes/{TIANGONG_PROCESS_UUID}_{version}.json", json.dumps(process))
+        if endpoint == "bundle":
+            archive.writestr(f"lifecyclemodels/{model_id}_{version}.json", json.dumps(model))
+    response = client.post(f"/api/import/tidas/{endpoint}", data={"strict_mode": "true"},
+                           files={"file": ("native.zip", buf.getvalue(), "application/zip")})
+    assert response.status_code == 200, response.text
+    report = response.json()
+    assert not report["errors"]
+    if endpoint == "processes":
+        with _db.SessionLocal() as db:
+            assert db.get(ReferenceProcess, TIANGONG_PROCESS_UUID).process_name == "Native process"
+        return
+    (project,) = report["created_projects"]
+    graph = client.get(f"/api/projects/{project['project_id']}/versions/1").json()["graph"]
+    assert graph["functionalUnit"] == "2 kg Native product"
+    assert graph["nodes"][0]["reference_product_flow_uuid"] == CHEMICAL_A_UUID
+
+
 class TestTidasRoundtrip:
-    """TIDAS export → import round-trip placeholder.
-
-    NOTE: The import endpoint currently has pre-existing lazy-import errors
-    from the main.py split. Several TIDAS import helpers are no longer exported
-    from app.main.
-    Round-trip import is tracked separately. This class only tests the
-    export side until the import bug is fixed.
-    """
-
-    @pytest.mark.skip(reason="TIDAS import helpers need to be restored after main.py split")
-    def test_single_process_roundtrip(self, client):
-        """Export a single-process project as TIDAS bundle, import it, compare results."""
-        db = _db.SessionLocal()
-        try:
+    def test_single_process_roundtrip(self, client, tmp_path, licensed_ghg_package_path):
+        """Reopen the imported model and compare both saved calculations."""
+        with solver_server(tmp_path), _db.SessionLocal() as db:
             _seed_basic_catalog(db)
-
-            # Step 1: Create original project and compute baseline
             graph = {
                 "functionalUnit": "1 kg chemical A",
                 "nodes": [
@@ -1256,92 +1627,32 @@ class TestTidasRoundtrip:
                 "exchanges": [],
             }
             project_id = _create_project_with_graph(client, db, graph, name="RoundTrip Source")
-            baseline = _run_calculation(client, db, project_id, graph=graph)
-            # Verify the baseline result is computed
-            assert baseline.get("lci_result") is not None
-            summary = baseline.get("summary", {})
-            assert summary.get("indicator_count", 0) > 0
-
-            # Step 2: Export TIDAS bundle
-            resp = client.post(f"/api/export/tidas/bundle", json={"project_id": project_id})
-            assert resp.status_code == 200, resp.text
-            zip_bytes = resp.content
-
-            # Step 3: Import the TIDAS bundle
-            resp = client.post(
-                "/api/import/tidas/bundle",
-                files={"file": ("tidas_bundle.zip", zip_bytes, "application/zip")},
-                data={"dry_run": False, "upsert_mode": "update"},
-            )
-            assert resp.status_code == 200, resp.text
-            import_data = resp.json()
-            assert import_data.get("imported_count", 0) > 0
-
-            # Step 4: Find the imported project and run calculation
-            imported_projects = client.get("/api/projects").json()
-            imported_ids = [p["id"] for p in imported_projects]
-            # The imported project should exist in the project list
-            assert len(imported_ids) > 0
-
-            # Step 5: Run calculation on the imported project and compare
-            # Find the first imported project version
-            import_project_id = imported_ids[0]
-            import_resp = client.post(f"/api/projects/{import_project_id}/versions", json={
-                "graph": {
-                    "functionalUnit": "1 kg chemical A",
-                    "nodes": [
-                        {
-                            "id": "np-1",
-                            "node_kind": "unit_process",
-                            "mode": "normalized",
-                            "process_uuid": "proc-chem-a-imported",
-                            "name": "Chemical A Production (Imported)",
-                            "location": "GLO",
-                            "reference_product": "chemical A",
-                            "inputs": [],
-                            "outputs": [
-                                {
-                                    "id": "out-product",
-                                    "flowUuid": "flow-chemical-a",
-                                    "name": "chemical A",
-                                    "unit": "kg",
-                                    "amount": 1.0,
-                                    "type": "technosphere",
-                                    "direction": "output",
-                                    "isProduct": True,
-                                }
-                            ],
-                            "emissions": [
-                                {
-                                    "id": "em-co2",
-                                    "flowUuid": CO2_FOSSIL_UUID,
-                                    "name": "carbon dioxide (fossil)",
-                                    "unit": "kg",
-                                    "amount": 0.5,
-                                    "type": "biosphere",
-                                    "direction": "output",
-                                }
-                            ],
-                        }
-                    ],
-                    "exchanges": [],
-                }
+            original = client.get(f"/api/projects/{project_id}/latest").json()["graph"]
+            baseline = _run_calculation(client, db, project_id, original)
+            exported = client.post("/api/export/tidas/bundle", json={
+                "project_id": project_id, "bundle_mode": "self_contained",
             })
-            assert import_resp.status_code == 200, import_resp.text
-            imported_result = _run_calculation(client, db, import_project_id,
-                graph={"functionalUnit": "1 kg chemical A",
-                    "nodes": [{"id": "np-1", "node_kind": "unit_process",
-                        "mode": "normalized", "process_uuid": "proc-chem-a-imported",
-                        "name": "Chemical A Production (Imported)", "location": "GLO",
-                        "reference_product": "chemical A", "inputs": [], "outputs": [
-                            {"id": "out-product", "flowUuid": "flow-chemical-a",
-                                "name": "chemical A", "unit": "kg", "amount": 1.0,
-                                "type": "technosphere", "direction": "output", "isProduct": True}],
-                        "emissions": [{"id": "em-co2", "flowUuid": CO2_FOSSIL_UUID,
-                            "name": "carbon dioxide (fossil)", "unit": "kg", "amount": 0.5,
-                            "type": "biosphere", "direction": "output"}]}],
-                    "exchanges": []})
-            # Verify the imported project also produces results
-            assert imported_result.get("lci_result") is not None
-        finally:
-            db.close()
+            assert exported.status_code == 200, exported.text
+            imported = client.post(
+                "/api/import/tidas/bundle",
+                files={"file": ("tidas_bundle.zip", exported.content, "application/zip")},
+                data={"strict_mode": "true", "upsert_mode": "skip"},
+            )
+            assert imported.status_code == 200, imported.text
+            report = imported.json()
+            assert not report["errors"]
+            project, = report["created_projects"]
+            imported_id = project["project_id"]
+            assert imported_id != project_id
+            reopened = client.get(f"/api/projects/{imported_id}/latest")
+            assert reopened.status_code == 200, reopened.text
+            saved = reopened.json()["graph"]
+            assert saved["functionalUnit"] == original["functionalUnit"]
+            recalculated = _run_calculation(client, db, imported_id, saved)
+            assert recalculated["run_id"] != baseline["run_id"]
+            for result in (baseline, recalculated):
+                lci = result["lci_result"]
+                climate = _indicator_index_by_category(lci["indicator_index"], "climate change")
+                row, = lci["product_result_index"]
+                assert row["product_flow_uuid"] == "flow-chemical-a"
+                assert lci["product_values"][climate] == pytest.approx([0.5])

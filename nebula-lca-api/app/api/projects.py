@@ -49,6 +49,7 @@ from ..services.graph_contract import (
     validate_graph_flow_type_contract,
     validate_graph_port_names_against_flow_catalog,
 )
+from ..services.lci_runtime import bind_linked_inventory
 from ..services.graph_storage import (
     compute_graph_hash_from_slim_graph,
     hydrate_graph_for_api,
@@ -388,6 +389,7 @@ def create_project_version(
                 },
             )
 
+    bind_linked_inventory(db, payload.graph)
     normalized_graph = _get_pts_helpers["_normalize_graph_json_for_storage"](
         payload.graph.model_dump(mode="python")
     )
@@ -513,6 +515,7 @@ def get_project_version(
         "_build_flow_sync_state_for_graph_json"
     ](db=db, graph_json=graph_json)
     project_integrity = _get_pts_helpers["_build_project_integrity_summary"](
+        graph=graph,
         pts_validation=pts_validation,
         flow_name_sync_needed=flow_name_sync_needed,
         outdated_flow_refs_count=outdated_flow_refs_count,
@@ -587,6 +590,7 @@ def get_project_latest_by_id(
         "_build_flow_sync_state_for_graph_json"
     ](db=db, graph_json=graph_json)
     project_integrity = _get_pts_helpers["_build_project_integrity_summary"](
+        graph=graph,
         pts_validation=pts_validation,
         flow_name_sync_needed=flow_name_sync_needed,
         outdated_flow_refs_count=outdated_flow_refs_count,

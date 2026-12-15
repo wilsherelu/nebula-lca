@@ -8,6 +8,8 @@ from pathlib import Path
 from urllib import request, error
 from urllib.parse import urlsplit
 
+from numpy.linalg import LinAlgError
+
 from .config import WORKSPACE_ROOT, settings
 from .schemas import HybridGraph
 from .solver import to_tiangong_like
@@ -35,6 +37,24 @@ def _ensure_embedded_solver_core() -> None:
     core_package = types.ModuleType("app.core")
     core_package.__path__ = [str(solver_core)]  # type: ignore[attr-defined]
     sys.modules.setdefault("app.core", core_package)
+
+
+def build_tiangong_technosphere(snapshot: dict) -> dict:
+    try:
+        _ensure_embedded_solver_core()
+    except RuntimeError:
+        # Server installations can deploy the Python solver in a separate image.
+        url = settings.nebula_lca_solver_api_url.rstrip("/") + "/v1/technosphere"
+        req = request.Request(
+            url,
+            data=json.dumps({"snapshot": snapshot}, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with _open_solver_request(req, timeout=120) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    matrix_builder = importlib.import_module("app.core.matrix_builder")
+    return matrix_builder.build_matrices_from_snapshot(snapshot)["A"]
 
 
 def _resolve_runtime_csv_dir(path: Path) -> Path:
@@ -178,7 +198,7 @@ def _source_elementary_flow_uuids(snapshot: dict) -> set[str]:
     }
 
 
-def _runtime_covered_elementary_uuids(snapshot: dict) -> set[str]:
+def _runtime_covered_elementary_uuids(snapshot: dict, runtime_dirs=None) -> set[str]:
     """Return source elementary UUIDs already characterized by the active runtime.
 
     Reuses the solver's in-process runtime cache so the flow index is parsed once
@@ -190,7 +210,7 @@ def _runtime_covered_elementary_uuids(snapshot: dict) -> set[str]:
     _ensure_embedded_solver_core()
     runtime_cache = importlib.import_module("app.core.ef31_runtime_cache")
     covered: set[str] = set()
-    for ef_dir in _resolve_embedded_ef31_dirs():
+    for ef_dir in runtime_dirs if runtime_dirs is not None else _resolve_embedded_ef31_dirs():
         source, _ = runtime_cache.GLOBAL_EF31_RUNTIME_CACHE._get_source(str(ef_dir))
         covered.update(source.flow_uuid_to_index.keys())
     return source_uuids & covered
@@ -240,6 +260,16 @@ def run_tiangong_lcia(
             data = json.loads(resp.read().decode("utf-8"))
     except error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="ignore")
+        if exc.code == 400:
+            try:
+                response = json.loads(detail)
+            except json.JSONDecodeError:
+                response = None
+            reason = response.get("detail") if isinstance(response, dict) else None
+            if reason == "Singular matrix" or (
+                isinstance(reason, dict) and reason.get("code") == "TECHNOSPHERE_MATRIX_SINGULAR"
+            ):
+                raise LinAlgError("Singular technosphere matrix") from exc
         raise RuntimeError(f"tiangong solver api failed (status={exc.code}): {detail}") from exc
     except Exception as exc:
         raise RuntimeError(f"tiangong solver api request failed: {exc}") from exc

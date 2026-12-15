@@ -9,6 +9,30 @@ import {
 import { useLcaGraphStore } from "./store/lcaGraphStore";
 
 describe("normalizeGraphPayload", () => {
+  it.each([false, true])("keeps separate elementary exchanges on reopen (normalize first: %s)", (normalize) => {
+    const node = {
+      id: "factory", node_kind: "unit_process", mode: "normalized", process_uuid: "factory",
+      name: "Factory", location: "GLO", reference_product: "item", inputs: [],
+      outputs: [{ id: "item", flowUuid: "item", name: "item", amount: 1, unit: "item",
+        direction: "output", type: "technosphere", isProduct: true, showOnNode: true }],
+      emissions: [
+        { id: "release", flowUuid: "co2", name: "CO2", amount: 10, unit: "kg",
+          direction: "output", type: "biosphere", showOnNode: true },
+        { id: "uptake", flowUuid: "co2", name: "CO2", amount: 1, unit: "kg",
+          direction: "input", type: "biosphere", showOnNode: true },
+      ],
+    };
+    const graph = { functionalUnit: "1 item", nodes: [node], exchanges: [] } as LcaGraphPayload;
+    const store = useLcaGraphStore.getState();
+    store.importGraph(normalize ? normalizeGraphPayload(normalizeGraphPayload(graph)) : graph);
+    store.importGraph(store.exportGraph());
+    const saved = store.exportGraph().nodes[0];
+    expect(saved.inputs.map(p => [p.id, p.amount])).toEqual([["uptake", 1]]);
+    expect(saved.outputs.map(p => [p.id, p.amount])).toEqual([["item", 1], ["release", 10]]);
+    expect(node.outputs).toHaveLength(1);
+    expect(node.emissions).toHaveLength(2);
+  });
+
   it("uses the repaired saved graph for the immediate calculation", () => {
     const staleGraph = { functionalUnit: "1 kg", nodes: [], exchanges: [], metadata: { state: "stale" } };
     const repairedGraph = { functionalUnit: "1 kg", nodes: [], exchanges: [], metadata: { state: "repaired" } };

@@ -1,0 +1,149 @@
+.canvas-flow-library {
+  position: absolute;
+  z-index: 8;
+  top: 12px;
+  left: 68px;
+  display: flex;
+  flex-direction: column;
+  width: min(320px, calc(100% - 80px));
+  max-height: min(440px, calc(100% - 24px));
+  min-width: 0;
+  overflow: hidden;
+  box-sizing: border-box;
+  color: #172b3a;
+  background: #fff;
+  border: 1px solid #dbe3e9;
+  border-radius: 10px;
+  box-shadow: 0 6px 20px rgb(25 46 65 / 15%);
+  font-size: 13px;
+}
+
+.canvas-flow-library__header,
+.canvas-flow-library__search,
+.canvas-flow-library__pagination {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+}
+
+.canvas-flow-library__header,
+.canvas-flow-library__pagination {
+  justify-content: space-between;
+}
+
+.canvas-flow-library__header h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.canvas-flow-library button,
+.canvas-flow-library input {
+  font: inherit;
+}
+
+.canvas-flow-library button {
+  min-height: 28px;
+  padding: 3px 7px;
+  border: 1px solid #dbe3e9;
+  border-radius: 5px;
+  color: inherit;
+  background: #fff;
+  cursor: pointer;
+}
+
+.canvas-flow-library button:hover:not(:disabled) {
+  background: #f0f6f8;
+}
+
+.canvas-flow-library button:focus-visible,
+.canvas-flow-library input:focus-visible {
+  outline: 2px solid #2f7985;
+  outline-offset: -2px;
+}
+
+.canvas-flow-library button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.canvas-flow-library .canvas-flow-library__close {
+  width: 28px;
+  padding: 0;
+  border-color: transparent;
+  font-size: 18px;
+  line-height: 1;
+}
+
+.canvas-flow-library__search {
+  padding-top: 0;
+  border-bottom: 1px solid #e8edf0;
+}
+
+.canvas-flow-library__search input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 7px;
+  border: 1px solid #dbe3e9;
+  border-radius: 5px;
+  color: inherit;
+  background: #fff;
+}
+
+.canvas-flow-library__search button {
+  flex: none;
+  white-space: nowrap;
+}
+
+.canvas-flow-library__body {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.canvas-flow-library__results {
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+}
+
+.canvas-flow-library .canvas-flow-library__flow {
+  display: grid;
+  width: 100%;
+  gap: 2px;
+  padding: 7px 6px;
+  border-color: transparent;
+  text-align: start;
+  cursor: grab;
+}
+
+.canvas-flow-library__flow > span,
+.canvas-flow-library__flow > small {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.canvas-flow-library__flow > small,
+.canvas-flow-library__feedback,
+.canvas-flow-library__pagination > span {
+  color: #486172;
+}
+
+.canvas-flow-library__feedback {
+  margin: 0;
+  padding: 14px 10px;
+}
+
+.canvas-flow-library__feedback p {
+  margin: 0 0 7px;
+}
+
+.canvas-flow-library__pagination {
+  flex-wrap: wrap;
+  border-top: 1px solid #e8edf0;
+  font-variant-numeric: tabular-nums;
+}

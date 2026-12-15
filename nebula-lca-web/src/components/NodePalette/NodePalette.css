@@ -1,0 +1,61 @@
+.panel.process-palette {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 10px 8px;
+  color: #293950;
+  font-size: 13px;
+}
+.process-palette header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-inline: 4px;
+}
+.process-palette header span { font-variant-numeric: tabular-nums; color: #667991; }
+.process-search, .process-rename {
+  padding: 7px 8px;
+  color: #64748b;
+  border: 1px solid #d7e0ea;
+  border-radius: 6px;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.process-search:focus-within { border-color: #3479e9; }
+.process-search svg { flex-shrink: 0; width: 15px; }
+.process-search input, .process-rename { font: inherit; min-width: 0; width: 100%; color: #273952; }
+.process-palette .process-search input { padding: 0; border: 0; outline: 0; }
+.process-empty {
+  line-height: 1.65;
+  text-align: center;
+  margin: 28px 6px;
+  color: #64748b;
+}
+.process-list { margin: 0; padding: 0; list-style: none; overflow-y: auto; min-height: 0; }
+.process-list li {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  min-height: 39px;
+  border-radius: 6px;
+  margin-bottom: 3px;
+}
+.process-list li:hover { background: #f3f7fc; }
+.process-list li.is-current { background: #eaf3ff; color: #1856b8; }
+.process-list button { border: 0; background: none; font: inherit; color: inherit; padding: 0; cursor: pointer; }
+.process-name { display: flex; align-items: center; min-width: 0; flex: 1; gap: 8px; min-height: 32px; text-align: left; }
+.process-name span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.process-dot { flex: none; height: 7px; width: 7px; border-radius: 50%; background: #229877; }
+.process-dot.incomplete { background: #d68a24; }
+.process-badges, .process-actions { display: flex; gap: 3px; align-items: center; }
+.process-badges span { font-size: 10px; border-radius: 4px; padding: 2px 4px; background: #e4edf9; color: #325a89; }
+.process-badges .incomplete { background: #fff2dc; color: #955300; }
+.process-actions { display: none; }
+.process-list li:is(:hover, :focus-within) .process-actions { display: flex; }
+.process-list li:is(:hover, :focus-within) .process-badges { display: none; }
+.process-actions button { display: grid; place-items: center; height: 26px; width: 22px; border-radius: 4px; color: #5a7292; }
+.process-actions svg { width: 15px; }
+.process-actions button:hover { color: #165dcc; background: #fff; }
