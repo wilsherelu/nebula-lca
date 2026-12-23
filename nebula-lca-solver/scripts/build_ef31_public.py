@@ -4,7 +4,7 @@ Source: JRC ILCD LCIA method data set ``6209b35f-9447-40b5-b68c-a1099e3674a0``
 (Climate change GWP100, European Commission - JRC, IPCC AR5).  Redistribution is
 permitted with attribution; see ``provenance.json`` next to the outputs.
 
-Nothing here reads the ecoinvent-derived ``data/EF3.1`` flow index or factor tables.
+Nothing here reads the full JRC ``data/EF3.1`` flow index or factor tables.
 Flow identity comes from the ILCD ``refObjectId`` UUIDs verbatim, names from the
 ``common:shortDescription`` elements verbatim, and coefficients from ``meanValue``.
 

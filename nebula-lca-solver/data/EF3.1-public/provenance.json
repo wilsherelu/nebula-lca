@@ -12,7 +12,7 @@
     "local_source_file": "C:\\Users\\31534\\PycharmProjects\\ILCD\\characterisation_factors.xlsx",
     "local_source_sha256": "9625891c5b7a47764e9c76e27597ec9ee6a9ee5ae9ee570432058b03d2ccd4b1",
     "source_note": "The ILCD XML data set is authoritative. The workbook is a spreadsheet rendering of the same data set; both were parsed independently and agree on all 1099 (flow UUID, flow name, mean value) triples in the same document order. Neither file is committed to the repository: they are external inputs identified by UUID and sha256 so the conversion can be re-run and re-audited.",
-    "not_used": "No row of these assets was taken from the ecoinvent-derived data/EF3.1 flow_index.csv (sha256 21f8ea69c6a73b1fbb2a30538911113e9795fbdc3713e61f318624bf9792b0ce, 89070 flows) or lcia_factors.csv (sha256 ac319af1b1eca835df6e80783af486875d04543dbc7a326789fa36a72f0193d3, 319575 factors). Those tables are not redistributed and are excluded from the public desktop payload."
+    "not_used": "No row of these assets was taken from the full JRC data/EF3.1 flow_index.csv (sha256 21f8ea69c6a73b1fbb2a30538911113e9795fbdc3713e61f318624bf9792b0ce, 89070 flows) or lcia_factors.csv (sha256 ac319af1b1eca835df6e80783af486875d04543dbc7a326789fa36a72f0193d3, 319575 factors). This directory is the standalone climate-only subset."
   },
   "license": {
     "copyright": true,

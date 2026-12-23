@@ -64,6 +64,13 @@ def _default_import_cache_root() -> Path:
 
 
 def _default_ef31_dir() -> str:
+    import sys
+
+    _meipass = getattr(sys, '_MEIPASS', None)
+    if _meipass:
+        _bundle_dir = Path(_meipass) / 'data' / 'ef31-characterization'
+        if all((_bundle_dir / _name).is_file() for _name in ('flow_index.csv', 'indicator_index.csv', 'lcia_factors.csv')):
+            return str(_bundle_dir)
     candidates = [
         WORKSPACE_ROOT / "ref_code" / "nebula-lca-solver" / "data" / "EF3.1",
         WORKSPACE_ROOT / "nebula-lca-solver" / "data" / "EF3.1",
