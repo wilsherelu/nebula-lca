@@ -1450,7 +1450,7 @@ def _normalize_graph_canvases_for_storage(graph_json: dict) -> dict:
 
 # ── Entry point ────────────────────────────────────────────────────────
 
-def _normalize_graph_json_for_storage(graph_json: dict) -> dict:
+def _normalize_graph_json_for_storage(graph_json: dict, *, allow_duplicate_names: bool = False) -> dict:
     """Normalize a graph JSON payload for persistent storage.
 
     Pipeline:
@@ -1464,12 +1464,14 @@ def _normalize_graph_json_for_storage(graph_json: dict) -> dict:
     Returns a new dict ready for slimming and hashing.
     """
     _enrich_market_process_input_sources_in_graph_json(graph_json)
-    _validate_process_name_uniqueness_for_graph_json(graph_json=graph_json, scope_label="main_graph")
+    if not allow_duplicate_names:
+        _validate_process_name_uniqueness_for_graph_json(graph_json=graph_json, scope_label="main_graph")
     graph = HybridGraph.model_validate(graph_json)
     normalize_graph_product_flags(graph)
     normalize_graph_edge_port_ids(graph)
     normalized = graph.model_dump(mode="python")
     normalized = _normalize_graph_canvases_for_storage(normalized)
-    _validate_process_name_uniqueness_for_graph_json(graph_json=normalized, scope_label="main_graph")
+    if not allow_duplicate_names:
+        _validate_process_name_uniqueness_for_graph_json(graph_json=normalized, scope_label="main_graph")
     normalized = _enrich_market_process_input_sources_in_graph_json(normalized)
     return _restore_graph_node_positions(source_graph_json=graph_json, normalized_graph_json=normalized)

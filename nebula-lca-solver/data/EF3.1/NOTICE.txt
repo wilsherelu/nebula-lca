@@ -8,3 +8,6 @@ Nebula contributors extracted the ILCD flow identifiers and characterization
 factors to CSV and reordered the 25 indicators. The category column describes
 the ordering used by the solver. The numerical factors are unchanged.
 This data is separate from the software license.
+
+regional_factors.csv retains the ILCD location and mean value of each
+regional factor together with its unspecified fallback, indexed as above.

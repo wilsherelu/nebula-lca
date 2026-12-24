@@ -224,6 +224,10 @@ def build_matrices_from_snapshot(
         scope="observed",
         issues=issues,
     )
+    from app.core.regional import process_country
+    b_matrix["countries"] = [
+        process_country(process_by_uuid[pid].get("location")) for pid in b_matrix["cols"]
+    ]
     env_flow_ids = b_matrix["rows"]
 
     c_entries: Dict[Tuple[str, str], float] = {}
@@ -361,6 +365,12 @@ def build_c_matrix_from_ef31(
     issues: Optional[List[str]] = None,
     report_missing: bool = True,
 ) -> dict:
+    if os.path.isfile(os.path.join(ef_dir, "regional_factors.csv")):
+        from app.core.ef31_runtime_cache import GLOBAL_EF31_RUNTIME_CACHE
+        return GLOBAL_EF31_RUNTIME_CACHE.build_c_matrix_from_dir(
+            ef_dir, b_matrix, lcia_methods, issues, report_missing
+        )
+
     if issues is None:
         issues = []
 
@@ -503,6 +513,12 @@ def build_c_matrix_from_ef31_sources(
     flows contribute to the same 25 EF3.1 indicator rows when their flow UUID
     libraries differ.  Indicator rows are canonicalized by ecoinvent_category.
     """
+    if any(os.path.isfile(os.path.join(d, "regional_factors.csv")) for d in ef_dirs):
+        from app.core.ef31_runtime_cache import GLOBAL_EF31_RUNTIME_CACHE
+        return GLOBAL_EF31_RUNTIME_CACHE.build_c_matrix_from_sources(
+            ef_dirs, b_matrix, lcia_methods, issues
+        )
+
     if issues is None:
         issues = []
 

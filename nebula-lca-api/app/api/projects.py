@@ -322,6 +322,21 @@ def delete_project(
     )
 
 
+def validate_version_edit(graph) -> bool:
+    try:
+        validate_graph_contract(graph, require_non_empty=True, allow_pts_nodes=True)
+        return True
+    except HTTPException as exc:
+        detail = exc.detail
+        if isinstance(detail, dict) and detail.get("code") in {
+            "INVALID_EDGE_PORT_BINDING",
+            "DUPLICATE_EDGE_BINDING",
+            "DUPLICATE_PROCESS_NAME",
+        }:
+            return False
+        raise
+
+
 @_base_router.post("/{project_id}/versions", response_model=ModelCreateResponse)
 def create_project_version(
     project_id: str,
@@ -335,7 +350,7 @@ def create_project_version(
     _get_pts_helpers["_canonicalize_pts_nodes_for_main_graph_save"](
         db=db, project_id=project_id, graph=payload.graph
     )
-    validate_graph_contract(payload.graph, require_non_empty=True, allow_pts_nodes=True)
+    can_compile = validate_version_edit(payload.graph)
     validate_graph_flow_type_contract(payload.graph, db=db, stage="save_version")
     validate_graph_port_names_against_flow_catalog(payload.graph, db=db, stage="save_version")
     graph_repairs = repair_impossible_flow_units(payload.graph, db, apply_catalog_updates=True)
@@ -391,7 +406,7 @@ def create_project_version(
 
     bind_linked_inventory(db, payload.graph)
     normalized_graph = _get_pts_helpers["_normalize_graph_json_for_storage"](
-        payload.graph.model_dump(mode="python")
+        payload.graph.model_dump(mode="python"), allow_duplicate_names=True
     )
     slim_graph = slim_graph_for_storage(normalized_graph)
     graph_hash = compute_graph_hash_from_slim_graph(slim_graph)
@@ -409,7 +424,7 @@ def create_project_version(
             db.commit()
         if latest_hash == graph_hash:
             pts_compile_summary = _get_pts_helpers["_compile_pts_on_save_if_needed"](
-                db=db, project_id=model.id, graph=payload.graph, compile_on_save=compile_pts_on_save,
+                db=db, project_id=model.id, graph=payload.graph, compile_on_save=can_compile and compile_pts_on_save,
             )
             return ModelCreateResponse(
                 project_id=model.id,
@@ -440,7 +455,7 @@ def create_project_version(
     db.commit()
     db.refresh(version)
     pts_compile_summary = _get_pts_helpers["_compile_pts_on_save_if_needed"](
-        db=db, project_id=model.id, graph=payload.graph, compile_on_save=compile_pts_on_save,
+        db=db, project_id=model.id, graph=payload.graph, compile_on_save=can_compile and compile_pts_on_save,
     )
     try:
         _auto_prune_versions(db=db, model_id=model.id)

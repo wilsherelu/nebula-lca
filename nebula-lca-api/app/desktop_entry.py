@@ -98,6 +98,11 @@ def _ensure_desktop_dirs() -> None:
 
 def main() -> None:
     data_dir = Path(os.environ.get("NEBULA_DATA_DIR") or Path.home() / "AppData" / "Roaming" / "Nebula LCA")
+    if hasattr(sys, "_MEIPASS") and (Path(sys._MEIPASS) / "data/ef31-characterization/regional_factors.csv").is_file():
+        os.environ["NEBULA_PUBLIC_CHARACTERIZATION_ONLY"] = "1"
+        if (Path(sys._MEIPASS) / "data/Tiangong/elementary_flows_sample.csv").is_file():
+            os.environ.setdefault("AUTO_BOOTSTRAP_REFERENCE_DATA_ON_STARTUP", "true")
+            os.environ.setdefault("NEBULA_FULL_CATALOG", "1")
     os.environ.setdefault("NEBULA_DESKTOP", "1")
     os.environ.setdefault("NEBULA_DATA_DIR", str(data_dir))
     os.environ.setdefault("NEBULA_DB_PATH", str(data_dir / "nebula-lca.db"))

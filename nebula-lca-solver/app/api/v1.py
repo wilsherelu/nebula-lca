@@ -94,6 +94,7 @@ def _filter_b_matrix_rows(b_matrix: dict, selected_rows: set[str]) -> dict:
 
 
 def _merge_c_packs(packs: list[dict], b_matrix: dict) -> dict:
+    regional = {}
     canonical_order: list[str] = []
     canonical_lookup: dict[str, dict] = {}
     canonical_entries: dict[tuple[str, str], float] = {}
@@ -105,6 +106,7 @@ def _merge_c_packs(packs: list[dict], b_matrix: dict) -> dict:
         runtime_flow_uuids.update(pack.get("runtime_flow_uuids", set()))
         lookup = pack.get("indicator_lookup", {})
         c_matrix = pack.get("C", {})
+        candidates = {(e["row"], e["col"]): e["values"] for e in c_matrix.get("regional", [])}
         for row_id in c_matrix.get("rows", []) or []:
             info = lookup.get(row_id, {})
             canonical_key = _canonical_ef31_indicator_key(info)
@@ -113,7 +115,7 @@ def _merge_c_packs(packs: list[dict], b_matrix: dict) -> dict:
             if canonical_key not in canonical_lookup:
                 canonical_order.append(canonical_key)
                 canonical_lookup[canonical_key] = _canonical_ef31_indicator_info(info)
-        for entry in c_matrix.get("data", []) or []:
+        for entry in pack.get("factor_entries", c_matrix.get("data", [])) or []:
             row_id = entry.get("row")
             flow_uuid = str(entry.get("col") or "")
             info = lookup.get(row_id, {})
@@ -121,9 +123,13 @@ def _merge_c_packs(packs: list[dict], b_matrix: dict) -> dict:
             if not canonical_key or not flow_uuid:
                 continue
             value = _to_float(entry.get("value"))
-            if value is None or value == 0:
+            if value is None:
                 continue
-            canonical_entries.setdefault((canonical_key, flow_uuid), value)
+            key = (canonical_key, flow_uuid)
+            if key not in canonical_entries:
+                canonical_entries[key] = value
+                if (row_id, flow_uuid) in candidates:
+                    regional[key] = candidates[row_id, flow_uuid]
 
     canonical_index = {key: idx for idx, key in enumerate(canonical_order)}
     c_entries_by_index: dict[tuple[int, str], float] = {}
@@ -141,7 +147,13 @@ def _merge_c_packs(packs: list[dict], b_matrix: dict) -> dict:
         for canonical_key, idx in canonical_index.items()
     }
     return {
-        "C": _build_matrix(list(range(len(canonical_order))), b_matrix.get("rows", []) or [], c_entries_by_index),
+        "C": {
+            **_build_matrix(list(range(len(canonical_order))), b_matrix.get("rows", []) or [], c_entries_by_index),
+            "regional": [
+                {"row": canonical_index[key], "col": uid, "values": values}
+                for (key, uid), values in regional.items()
+            ],
+        },
         "indicator_lookup": indicator_lookup,
         "matched_flow_uuids": matched_flow_uuids,
         "runtime_flow_uuids": runtime_flow_uuids,

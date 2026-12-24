@@ -65,6 +65,45 @@ describe("manual foreground connection", () => {
     });
   });
 
+  it("skips dual-quantityMode exchanges during conservation check", () => {
+    const graph = useLcaGraphStore.getState().exportGraph();
+    const [provider, consumer] = graph.nodes;
+    provider.mode = "balanced";
+    consumer.mode = "balanced";
+    const flowUuid = provider.outputs[0].flowUuid;
+    provider.outputs[0].unit = "MJ";
+    provider.outputs[0].amount = 1;
+    consumer.inputs[0].flowUuid = flowUuid;
+    consumer.inputs[0].unit = "MJ";
+    consumer.inputs[0].amount = 2;
+    const sourceHandle = `out:${provider.outputs[0].id}`;
+    const targetHandle = `in:${consumer.inputs[0].id}`;
+    graph.exchanges = [
+      {
+        id: "exchange-1",
+        fromNode: provider.id,
+        toNode: consumer.id,
+        sourceHandle,
+        targetHandle,
+        flowUuid,
+        flowName: provider.outputs[0].name,
+        unit: "MJ",
+        amount: 2,
+        providerAmount: 1,
+        consumerAmount: 2,
+        quantityMode: "dual",
+        allocation: "none",
+        type: "technosphere",
+      },
+    ];
+    useLcaGraphStore.getState().importGraph(graph);
+    expect(useLcaGraphStore.getState().getBalancedWarnings()).toHaveLength(0);
+    expect(useLcaGraphStore.getState().exportGraph().exchanges[0].quantityMode).toBe("dual");
+    graph.exchanges[0].quantityMode = "single";
+    useLcaGraphStore.getState().importGraph(graph);
+    expect(useLcaGraphStore.getState().getBalancedWarnings()).toHaveLength(1);
+  });
+
   it.each([
     { amount: 1, expectedInput: 3.6, warnings: 0 },
     { amount: 0.5, expectedInput: 1.8, warnings: 1 },

@@ -254,8 +254,8 @@ class HybridNode(BaseModel):
 
 class HybridEdge(BaseModel):
     id: str
-    fromNode: str
-    toNode: str
+    fromNode: str = ""
+    toNode: str = ""
     sourceHandle: str | None = None
     targetHandle: str | None = None
     source_port_id: str | None = Field(default=None, alias="sourcePortId")

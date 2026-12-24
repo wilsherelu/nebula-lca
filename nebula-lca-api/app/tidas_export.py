@@ -1434,7 +1434,9 @@ def _build_flow_data(db: Session, flow_uuid: str, report: ExportReport) -> dict 
     if flow_record.unit_group:
         flow_dataset["flowInformation"]["unitGroup"] = flow_record.unit_group
     flow_dataset["flowInformation"]["flowType"] = _flow_type_for_tidas(flow_record.flow_type)
-    if flow_record.compartment:
+    # Product categories belong in classificationInformation. A compartment
+    # denotes an environmental exchange to other TIDAS readers.
+    if flow_record.compartment and flow_dataset["flowInformation"]["flowType"] == "Elementary flow":
         flow_dataset["flowInformation"]["compartment"] = flow_record.compartment
 
     if not flow_record.compartment:
@@ -1770,11 +1772,25 @@ def _build_process_data(
         "modellingAndValidation": _process_modelling_and_validation(),
     }
 
+    # Readers of the flat exchanges need the same product roles and fractions
+    # as readers of the numeric ILCD exchanges, including zero allocations.
+    portable_exchanges = []
+    for exchange in exchanges:
+        key = exchange["@dataSetInternalID"]
+        item = dict(exchange)
+        if key == ref_internal_id:
+            item["is_reference_flow"] = True
+        if allocation_factors and key in allocation_factors and _exchange_direction(exchange.get("direction")) == "Output":
+            item["is_product"] = True
+            item["allocatedFraction"] = allocation_factors[key]
+        portable_exchanges.append(item)
     report.process_count += 1
     return {
         "processDataSet": process_dataset,
         "json_tg": {
-            "process_uuid": process_uuid,
+            "process_uuid": _tidas_uuid(process_uuid),
+            "originalProcessId": process_uuid,
+            "location": tidas_location,
             "process_name": process_name,
             "reference_flow_internal_id": ref_internal_id,
             "reference_flow_source_uuid": ref_flow_uuid,
@@ -1782,7 +1798,7 @@ def _build_process_data(
                 "amount": reference_amount,
                 "unit": reference_exchange.get("unit") if reference_exchange else None,
             },
-            "exchanges": exchanges,
+            "exchanges": portable_exchanges,
         },
     }
 
@@ -1922,6 +1938,7 @@ def _build_tidas_xflow(graph: dict, instances: list[dict], reference_id: str,
         )
     nodes, edges = [], []
     flows = {}
+    instance_ids = {item["node_id"]: item["internal_id"] for item in instances}
     version = TIDAS_DEFAULT_DATASET_VERSION
     request = _target_request(graph)
     for instance in instances:
@@ -1971,7 +1988,7 @@ def _build_tidas_xflow(graph: dict, instances: list[dict], reference_id: str,
                         data.update(targetAmount=float(port["amount"]) * float(factor), targetUnit=port.get("unit"))
                 ports.append({"id": port_id, "group": "group" + direction, "data": details})
                 flows[(node_id, direction, port_id)] = flow
-        nodes.append({"id": node_id, "x": position.get("x", 0), "y": position.get("y", 0),
+        nodes.append({"id": instance_ids[node_id], "x": position.get("x", 0), "y": position.get("y", 0),
                       "data": data, "ports": {"items": ports}})
     for edge in graph.get("exchanges") or []:
         source, target = edge.get("fromNode"), edge.get("toNode")
@@ -1980,11 +1997,11 @@ def _build_tidas_xflow(graph: dict, instances: list[dict], reference_id: str,
         incoming = flows.get((target, "Input", in_id))
         if not output or not incoming:
             continue
-        edges.append({"id": edge.get("id"), "source": {"cell": source, "port": out_id},
-                      "target": {"cell": target, "port": in_id},
+        edges.append({"id": edge.get("id"), "source": {"cell": instance_ids[source], "port": out_id},
+                      "target": {"cell": instance_ids[target], "port": in_id},
                       "data": {"connection": {"outputExchange": {
                           "@flowUUID": output, "@version": version,
-                          "downstreamProcess": {"@flowUUID": incoming, "@version": version},
+                          "downstreamProcess": {"@id": instance_ids[target], "@flowUUID": incoming, "@version": version},
                       }}}})
     return {"nodes": nodes, "edges": edges}
 
@@ -2175,7 +2192,11 @@ def _build_model_data(
                 graph_json, process_instances, reference_id,
                 exchange_ids or {}, reference_ids or {},
             ),
-            "submodels": [],
+            "submodels": [
+                {"instanceId": item["internal_id"], "id": _tidas_uuid(item["process_uuid"]),
+                 "version": TIDAS_DEFAULT_DATASET_VERSION, "type": "secondary"}
+                for item in process_instances
+            ],
         },
     }
 
@@ -2252,7 +2273,7 @@ def _build_manifest(
         ref_entries.append({
             "table": ref_table,
             "id": ref_id,
-            "version": version,
+            "version": ref_stem.rsplit("_", 1)[-1] if "_" in ref_stem else version,
             "file_path": ref_file,
             "rule_verification": True,
         })
@@ -3030,6 +3051,11 @@ def export_bundle(
                             unit_group_uuid = str(unit_group.get("uuid") or "").strip()
                             if unit_group_uuid:
                                 bundled_unit_groups[unit_group_uuid] = unit_group
+                                # Let readers resolve the complete property → unit group chain.
+                                # An inline unit can short-circuit versioned dependency resolution.
+                                info = flow_data["flowDataSet"]["flowInformation"]
+                                if info.get("referenceUnit") and info["referenceUnit"] == unit_group.get("reference_unit"):
+                                    flow_data["json_tg_reference_unit"] = info.pop("referenceUnit")
                 zf.writestr(
                     f"flows/{flow_uuid}_{dataset_version}.json",
                     json.dumps(flow_data, ensure_ascii=False, indent=2),
@@ -3095,7 +3121,8 @@ def export_bundle(
                 )
 
         for unit_group_uuid, unit_group in sorted(bundled_unit_groups.items()):
-            file_path = f"unitgroups/{unit_group_uuid}_{dataset_version}.json"
+            group_version = unit_group.get("version") or "01.00.000"
+            file_path = f"unitgroups/{unit_group_uuid}_{group_version}.json"
             reference_files.append(file_path)
             zf.writestr(
                 file_path,
@@ -3105,7 +3132,8 @@ def export_bundle(
         for flow_property_uuid, bundle_info in sorted(bundled_flow_properties.items()):
             reference = bundle_info.get("reference") or {}
             unit_group = bundle_info.get("unit_group") or {}
-            file_path = f"flowproperties/{flow_property_uuid}_{dataset_version}.json"
+            property_version = reference.get("@version") or "01.00.000"
+            file_path = f"flowproperties/{flow_property_uuid}_{property_version}.json"
             reference_files.append(file_path)
             zf.writestr(
                 file_path,

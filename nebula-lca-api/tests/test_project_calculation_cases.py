@@ -220,10 +220,10 @@ def _export_checked_purchased_electricity(client, tmp_path, project_id, purchase
         ]
     info = lifecycle["lifeCycleModelDataSet"]["lifeCycleModelInformation"]
     xflow = lifecycle["json_tg"]["xflow"]
-    assert {node["id"] for node in xflow["nodes"]} == {"node-a", "node-b"}
+    assert {node["id"] for node in xflow["nodes"]} == {"0", "1"}
     edge, = xflow["edges"]
-    assert edge["source"] == {"cell": "node-a", "port": "out-intermediate"}
-    assert edge["target"] == {"cell": "node-b", "port": "in-intermediate"}
+    assert edge["source"] == {"cell": "0", "port": "out-intermediate"}
+    assert edge["target"] == {"cell": "1", "port": "in-intermediate"}
     assert lifecycle["json_tg"]["graph"]["functionalUnit"] == "1 item final product"
     instance_id = info["quantitativeReference"]["referenceToReferenceProcess"]
     assert type(instance_id) is int
@@ -563,7 +563,8 @@ def test_workspace_edit_survives_opaque_graph_and_versioned_unit_conversion(
                     port.update(flow_source_namespace=TG_LEGACY_NAMESPACE, flow_version=TG_LEGACY_VERSION)
                 customer["reference_product_flow_uuid"] = "flow-final"
                 # A workspace save updates the canvas but preserves unknown extensions.
-                cell = next(c for c in model["json_tg"]["xflow"]["nodes"] if c["id"] == customer["id"])
+                index = next(p["internal_id"] for p in model["process_instances"] if p["node_id"] == customer["id"])
+                cell = next(c for c in model["json_tg"]["xflow"]["nodes"] if c["id"] == index)
                 cell["position"] = {"x": 711, "y": 236}
                 cell["data"].update(targetAmount=2, targetUnit="item")
                 purchase = next(p for p in cell["ports"]["items"] if p["id"] == "in-intermediate")
@@ -641,7 +642,8 @@ def test_multi_product_reference_and_allocation_match_saved_selection(
     with zipfile.ZipFile(package) as archive:
         manifest = json.loads(archive.read("manifest.json"))
         (entry,) = [row for row in manifest["entries"] if row["table"] == "processes"]
-        process_data = json.loads(archive.read(entry["file_path"]))["processDataSet"]
+        process_doc = json.loads(archive.read(entry["file_path"]))
+        process_data = process_doc["processDataSet"]
     ref_id = process_data["processInformation"]["quantitativeReference"]["referenceToReferenceFlow"]
     (reference,) = [row for row in process_data["exchanges"]["exchange"] if row["@dataSetInternalID"] == ref_id]
     assert reference["referenceToFlowDataSet"]["@refObjectId"] == "flow-product-b"
@@ -650,6 +652,11 @@ def test_multi_product_reference_and_allocation_match_saved_selection(
         for row in process_data["exchanges"]["exchange"] if "allocations" in row
     }
     assert allocations == {"flow-product-a": 25.0, "flow-product-b": 75.0}
+    flat = process_doc["json_tg"]["exchanges"]
+    assert [row["flow_uuid"] for row in flat if row.get("is_reference_flow")] == ["flow-product-b"]
+    assert {row["flow_uuid"]: row["allocatedFraction"] for row in flat if row.get("is_product")} == {
+        "flow-product-a": 0.25, "flow-product-b": 0.75,
+    }
 
     imported_project_id = _import_tidas_project_copy(client, package)
     reopened = client.get(f"/api/projects/{imported_project_id}/versions/1")

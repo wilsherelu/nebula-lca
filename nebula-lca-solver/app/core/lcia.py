@@ -19,4 +19,7 @@ def compute_lcia(a_matrix: dict, b_matrix: dict, c_matrix: dict) -> np.ndarray:
         c[entry["row_index"], entry["col_index"]] = entry["value"]
 
     a_inv = np.linalg.inv(a)
+    if c_matrix.get("regional") and any(b_matrix.get("countries", [])):
+        from app.core.regional import apply_regional
+        return apply_regional(b_matrix, c_matrix, b, c) @ a_inv
     return c @ (b @ a_inv)

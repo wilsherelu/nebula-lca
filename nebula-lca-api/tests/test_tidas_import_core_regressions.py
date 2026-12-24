@@ -1,4 +1,5 @@
 from app.services.tidas_import_core import (
+    _adapt_embedded_nebula_graph,
     _apply_tidas_node_positions,
     _build_tidas_graph_from_model_record,
     _build_tidas_graph_from_xflow_record,
@@ -21,6 +22,91 @@ from app.services.reference_catalog import (
     _materialize_process_exchanges_for_graph,
 )
 import pytest
+
+
+def test_flat_flow_keeps_explicit_identity_and_canonicalizes_mass_group():
+    record, error = _extract_tidas_flow_record({
+        "flow_uuid": "feed", "flow_name": "Feed", "flow_name_en": "Feedstock",
+        "default_unit": "kg", "unit_group": "Mass units", "flow_type": "Product flow",
+    })
+    assert not error
+    assert record["flow_uuid"] == "feed"
+    assert record["flow_name"] == "Feed"
+    assert record["flow_name_en"] == "Feedstock"
+    assert record["unit_group"] == "Units of mass"
+
+
+def test_flat_product_roundtrip_reuses_snapshot_but_rejects_changed_property():
+    from app.services.flow_versions import create_flow_version_snapshot
+    from app.tidas_reference import get_tidas_flow_property_reference
+
+    row = {"flow_uuid": "flat-mass", "flow_name": "Feed", "flow_type": "Intermediate product",
+           "unit_group": "Mass units", "default_unit": "kg", "version": "01.02.003"}
+    flat, error = _extract_tidas_flow_record(row)
+    assert not error and flat["source_version"] == row["version"]
+    ref = get_tidas_flow_property_reference("Units of mass")
+    assert flat["flow_type"] == "Product flow"
+    assert flat["tidas_flow_property_uuid"] == ref["@refObjectId"]
+    assert flat["tidas_flow_property_version"] == ref["@version"]
+    identity = {"source_namespace": "test", "source_version": row["version"]}
+    Base.metadata.create_all(bind=engine)
+    with SessionLocal() as db:
+        snapshot, created = create_flow_version_snapshot(db, flow_record=flat, **identity)
+        assert created
+        db.flush()
+        explicit = dict(row, flow_type="Product flow", unit_group="Units of mass",
+                        flow_property_uuid=ref["@refObjectId"], flow_property_version=ref["@version"])
+        record, error = _extract_tidas_flow_record(explicit)
+        assert not error
+        assert create_flow_version_snapshot(db, flow_record=record, **identity) == (snapshot, False)
+        changed, error = _extract_tidas_flow_record(dict(explicit, flow_property_uuid="other-property"))
+        assert not error
+        with pytest.raises(ValueError, match="snapshot conflict"):
+            create_flow_version_snapshot(db, flow_record=changed, **identity)
+
+
+def test_foreground_linear_edge_preserves_quantity_and_rejects_conflicting_amounts():
+    import json
+    from pathlib import Path
+    from pydantic import ValidationError
+
+    case = Path(__file__).parent / "fixtures/project_cases/chain_two_processes/case.json"
+    graph = json.loads(case.read_bytes())["graph"]
+    graph["nodes"][0].update(mode="foreground", lci_role="unit_process")
+    edge = graph["exchanges"][0]
+    edge.update(quantityMode="linear", allocation="", consumerAmount=None, providerAmount=None)
+    adapted = _adapt_embedded_nebula_graph(graph, validate_bindings=True)
+    assert adapted["nodes"][0]["mode"] == "normalized"
+    assert adapted["exchanges"][0]["quantityMode"] == "single"
+    assert adapted["exchanges"][0]["amount"] == edge["amount"]
+    assert edge["quantityMode"] == "linear"
+    edge["consumerAmount"] = edge["amount"] + 1
+    with pytest.raises(ValidationError):
+        _adapt_embedded_nebula_graph(graph)
+
+
+def test_embedded_project_preserves_quantity_coproduct_on_reopen():
+    import json
+    from pathlib import Path
+    from app.services.graph_storage import repair_tidas_product_flags
+
+    case = Path(__file__).parent / "fixtures/project_cases/chain_two_processes/case.json"
+    graph = json.loads(case.read_bytes())["graph"]
+    outputs = graph["nodes"][0]["outputs"]
+    main = outputs[0]
+    main.update(is_reference_product=True, unitGroup="Mass units")
+    outputs.append({**main, "id": "co", "flowUuid": "coproduct", "amount": 1 / 3,
+                    "is_reference_product": False})
+    outputs.append({**outputs[-1], "id": "by", "flowUuid": "byproduct", "isProduct": False})
+    adapted = _adapt_embedded_nebula_graph(graph, validate_bindings=True)
+    repair_tidas_product_flags(adapted)
+    node = adapted["nodes"][0]
+    ports = {p["id"]: p for p in node["outputs"]}
+    assert node["reference_product_flow_uuid"] == main["flowUuid"]
+    assert ports[main["id"]]["unitGroup"] == "Units of mass"
+    assert ports["co"]["isProduct"] and ports["co"]["allocationBasis"]["method"] == "quantity"
+    assert not ports["by"]["isProduct"]
+    assert repair_tidas_product_flags(adapted) == []
 
 
 def test_legacy_target_requires_one_unambiguous_product_and_matching_unit():
@@ -670,6 +756,7 @@ def test_xflow_target_converts_quantity_and_exports_the_edited_version(monkeypat
 def test_target_unit_survives_a_wire_roundtrip_while_science_uses_product_batches(monkeypatch, mode):
     from app.services.tidas_canvas import merge_canvas_edits
     from app.tidas_export import _build_tidas_xflow, _target_instance_factor
+    from app.services.tidas_import_core import _restore_xflow_node_ids
 
     monkeypatch.setattr("app.tidas_export.build_unit_reference_maps", lambda db: (
         {("mass", "kg"): 1, ("mass", "g"): 0.001}, {"mass": "kg"},
@@ -683,7 +770,9 @@ def test_target_unit_survives_a_wire_roundtrip_while_science_uses_product_batche
     assert _target_instance_factor(graph, object()) == ("n", "1.5")
     instances = [{"internal_id": "0", "node_id": "n", "process_uuid": "p"}]
     xflow = _build_tidas_xflow(graph, instances, "0", {("p", "Output", "out"): "0"}, {"p": "0"})
-    cell, = xflow["nodes"]
+    assert xflow["nodes"][0]["id"] == "0"
+    cell, = _restore_xflow_node_ids(xflow, instances)["nodes"]
+    assert cell["id"] == "n"
     assert (cell["data"]["targetAmount"], cell["data"]["targetUnit"]) == (3000, "g")
     updated, edited = merge_canvas_edits(graph, [cell], [])
     assert not edited and updated["metadata"]["project_preferences"]["target_product"] == config
@@ -957,3 +1046,26 @@ def test_allocated_non_product_exchange_is_not_defined_as_product() -> None:
 
     assert reference["isProduct"] is True
     assert elementary["isProduct"] is False
+
+
+def test_adapt_editable_tidas_copy_to_clone():
+    import json
+    from pathlib import Path
+    from pydantic import ValidationError
+
+    graph = json.loads((Path(__file__).parent / "fixtures/project_cases/chain_two_processes/case.json").read_bytes())["graph"]
+    graph["nodes"][0].update(mode="balanced", lci_role="foreground", import_mode="editable_tidas_copy")
+    snapshot = json.loads(json.dumps(graph))
+
+    result = _adapt_embedded_nebula_graph(graph, validate_bindings=True)
+    assert isinstance(result, dict)
+    first = result["nodes"][0]
+    assert first["mode"] == "balanced"
+    assert not first.get("lci_role")
+    assert first["import_mode"] == "editable_clone"
+    assert graph == snapshot
+
+    bad = json.loads((Path(__file__).parent / "fixtures/project_cases/chain_two_processes/case.json").read_bytes())["graph"]
+    bad["nodes"][0].update(mode="balanced", lci_role="bogus_role")
+    with pytest.raises(ValidationError):
+        _adapt_embedded_nebula_graph(bad, validate_bindings=True)

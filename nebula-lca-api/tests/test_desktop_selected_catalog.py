@@ -46,7 +46,7 @@ def test_selected_profile_initializes_original_source_and_replays_without_overwr
     Base.metadata.create_all(engine)
     profile = DATA / 'provider_profiles/steel_elementary_catalog.v1.provenance.json'
     with Session(engine) as db:
-        result = bootstrap_selected_references(db, profile, ef31_dir=str(DATA / 'EF3.1'), elementary_source='ef3.1')
+        result = bootstrap_selected_references(db, profile, ef31_dir=str(DATA.parents[1] / 'nebula-lca-solver/data/EF3.1'), elementary_source='ef3.1')
         assert not result['errors']
         co2 = db.get(FlowRecord, '08a91e70-3ddc-11dd-923d-0050c2490048')
         assert co2.source == 'ef3.1'
@@ -59,7 +59,7 @@ def test_selected_profile_initializes_original_source_and_replays_without_overwr
         counts = (db.query(FlowRecord).count(), db.query(UnitDefinition).count())
         co2.flow_name = 'User-owned label'
         db.commit()
-        bootstrap_selected_references(db, profile, ef31_dir=str(DATA / 'EF3.1'), elementary_source='ef3.1')
+        bootstrap_selected_references(db, profile, ef31_dir=str(DATA.parents[1] / 'nebula-lca-solver/data/EF3.1'), elementary_source='ef3.1')
         assert db.get(FlowRecord, co2.flow_uuid).flow_name == 'User-owned label'
         assert (db.query(FlowRecord).count(), db.query(UnitDefinition).count()) == counts
 
@@ -71,8 +71,25 @@ def test_startup_hook_uses_selected_profile_even_without_legacy_bootstrap(monkey
     Base.metadata.create_all(engine)
     monkeypatch.setenv('NEBULA_REFERENCE_BOOTSTRAP_PROFILE', str(DATA / 'provider_profiles/steel_elementary_catalog.v1.provenance.json'))
     monkeypatch.setattr(main.settings, 'auto_bootstrap_reference_data_on_startup', False)
-    monkeypatch.setattr(main.settings, 'nebula_lca_ef31_dir', str(DATA / 'EF3.1'))
+    monkeypatch.setattr(main.settings, 'nebula_lca_ef31_dir', str(DATA.parents[1] / 'nebula-lca-solver/data/EF3.1'))
     with Session(engine) as db:
         main._bootstrap_reference_data_if_needed(db=db)
         assert db.get(FlowRecord, '08a91e70-3ddc-11dd-923d-0050c2490048').source == main.BUILTIN_ELEMENTARY_FLOW_SOURCE
         assert db.get(UnitGroup, 'Units of energy').source_uuid is not None
+
+
+def test_partial_catalog_requires_missing_uuids_even_with_user_rows(tmp_path):
+    from app.main import catalog_complete
+
+    (tmp_path / "flow_index.csv").write_text("index;FlowUUID\n0;a\n1;b\n", encoding="utf8")
+    (tmp_path / "intermediate_flows_sample.csv").write_text("flow_uuid,name\nc,product\n", encoding="utf8")
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        for uid in ("user", "a", "c", "b"):
+            db.add(FlowRecord(flow_uuid=uid, flow_name=uid, flow_type="Elementary flow",
+                              default_unit="kg", unit_group="Units of mass"))
+            db.flush()
+            if uid == "c":
+                assert catalog_complete(db, tmp_path, tmp_path) == (False, True)
+        assert catalog_complete(db, tmp_path, tmp_path) == (True, True)

@@ -208,6 +208,14 @@ export function useTianGongFlowRefresh(
           );
       setError(err);
       onError?.(err);
+      if (String(err.code) === "DATA_PLATFORM_TIANGONG_ACCOUNT_NOT_FOUND") {
+        onStatus?.(
+          language === "zh"
+            ? "在线刷新请先在数据接入配置天工账号，可直接引用本地流。"
+            : "To refresh online, please configure the Tiangong account in Data Access first; you can use local flows directly.",
+        );
+        return null;
+      }
       const codePart = err.code
         ? ` [${err.code}]`
         : "";

@@ -82,6 +82,40 @@ export function FlowPickerDialog({
 }: Props) {
   const zh = language === "zh";
   const t = (cn: string, en: string) => (zh ? cn : en);
+  const translateFlowLabel = (value: string) => {
+    if (!zh || !value) return value;
+    const normalized = value.replace(/\s+/g, " ").trim();
+    if (!normalized) return value;
+    const labels: Record<string, string> = {
+      emissions: "排放",
+      "emissions to air, unspecified": "排向空气，未指定区域",
+      "emissions to urban air close to ground": "城市近地面空气",
+      "emissions to non-urban air or from high stacks": "非城市空气或高烟囱排放",
+      "emissions to lower stratosphere and upper troposphere": "平流层下部和对流层上部",
+      "emissions to air, indoor": "室内空气",
+      "resources from air": "来自空气",
+      "renewable material resources from air": "来自空气的可再生物质资源",
+      "emissions to air": "排向空气",
+      "emissions to water": "排向水体",
+      "emissions to soil": "排向土壤",
+      "emissions to agricultural soil": "排向农业土壤",
+      "emissions to sea water": "排向海水",
+      "emissions to fresh water": "排向淡水",
+      "emissions to unspecified": "排向未指定",
+      unspecified: "未指定",
+      resources: "资源",
+      "(long-term)": "（长期）",
+    };
+    const key = normalized.toLowerCase();
+    if (labels[key]) return labels[key];
+    const longTermMatch = normalized.match(/^(.*?)\s*\(long-term\)$/i);
+    if (longTermMatch) {
+      const base = longTermMatch[1].trim();
+      return `${labels[base.toLowerCase()] ?? base}（长期）`;
+    }
+    return value;
+  };
+
   return (
     <div className="overlay-modal">
       <section className="overlay-panel flow-picker-panel" role="dialog" aria-modal="true" aria-label={elementary ? t("引用基本流", "Use Elementary Flow") : t("引用中间流", "Use Intermediate Flow")}>
@@ -149,6 +183,17 @@ export function FlowPickerDialog({
               </thead>
               <tbody>
                 {flows.map((flow) => {
+                  const pathSegments = `${flow.compartment ?? ""};${flow.subcompartment ?? ""}`
+                    .split(";")
+                    .map((part) => part.trim())
+                    .filter(Boolean);
+
+                  const hasNestedPath = elementary && pathSegments.length > 1;
+                  const parentSegments = hasNestedPath ? pathSegments.slice(0, -1) : pathSegments;
+
+                  const leaf = hasNestedPath ? pathSegments[pathSegments.length - 1] : "";
+                  const parentLabel = parentSegments.map(translateFlowLabel).join("; ");
+                  const leafLabel = leaf ? translateFlowLabel(leaf) : "";
                   const englishName = String(flow.flow_name_en ?? "").trim();
                   const hasSeparateEnglishName = distinctName(flow.flow_name, englishName);
                   const primaryName = zh && hasSeparateEnglishName ? flow.flow_name : (englishName || flow.flow_name);
@@ -161,13 +206,13 @@ export function FlowPickerDialog({
                       </td>
                       {elementary && <td className="flow-picker-english-name-col"><span className="flow-picker-ellipsis">{hasSeparateEnglishName ? englishName : "—"}</span></td>}
                       <td>{flow.default_unit || "—"}</td>
-                      <td><span className="flow-picker-ellipsis">{flow.compartment || "—"}</span></td>
-                      {elementary && <td className="flow-picker-subcategory-col"><span className="flow-picker-ellipsis">{flow.subcompartment || "—"}</span></td>}
+                      <td><span className="flow-picker-path" title={flow.compartment || undefined}>{parentLabel || "—"}</span></td>
+                      {elementary && <td className="flow-picker-subcategory-col"><span className="flow-picker-path" title={flow.subcompartment || flow.compartment || undefined}>{leafLabel || "—"}</span></td>}
                       <td className="flow-picker-source-cell">
-                        <span>{flow.source || "unknown"}</span>
+                        <span>{flow.source === "ef3.1" ? "EF 3.1" : flow.source || "unknown"}</span>
                         {(flow.version_label || flow.source_version) && <small>{flow.version_label || flow.source_version}</small>}
-                        {elementary && (!flow.source_namespace || !flow.source_version) &&
-                          <small>{t("缺少精确来源版本，不能直接用于 LCIA", "Exact source/version missing; not ready for LCIA")}</small>}
+                        {elementary && flow.source !== "ef3.1" && (!flow.source_namespace || !flow.source_version) &&
+                          <small>{t("来源版本未记录", "Source version unavailable")}</small>}
                       </td>
                       <td className="flow-picker-action-cell">
                         <div className="flow-picker-action-group">

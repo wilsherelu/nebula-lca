@@ -2335,7 +2335,7 @@ export default function App() {
       return;
     }
     const method = replace ? "replaceState" : "pushState";
-    window.history[method](window.history.state, "", nextPath);
+    if (window.location.protocol !== "file:") window.history[method](window.history.state, "", nextPath);
     routeSyncRef.current = nextPath;
     setRouteProjectId(getProjectIdFromPathname(nextPathname));
     setRouteProjectVersion(nextAppMode === "editor" ? nextVersion : null);

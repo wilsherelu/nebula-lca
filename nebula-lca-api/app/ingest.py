@@ -571,6 +571,7 @@ def import_unit_groups_from_excel(
     file_path: str,
     *,
     replace_existing: bool = False,
+    preserve_existing: bool = False,
 ) -> dict:
     path = Path(file_path)
     if not path.exists():
@@ -601,6 +602,8 @@ def import_unit_groups_from_excel(
                 continue
 
             group = db.get(UnitGroup, group_name)
+            if preserve_existing and group is not None:
+                continue
             if group is None:
                 group = UnitGroup(name=group_name, reference_unit=None)
                 db.add(group)

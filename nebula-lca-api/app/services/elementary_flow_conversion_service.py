@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import csv
+import os
 import json
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -13,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from ..elementary_flow_conversion.package_loader import configured_mapping_package_path, load_mapping_package
 from ..flow_unit_semantics import build_unit_reference_maps, resolve_flow_port_unit_semantics
+from ..config import settings
 from ..models import FlowRecord, ReferenceProcess
 from ..source_policy import SOURCE_SPACE_TIANGONG, classify_flow_source
 from .provider_contract import ProviderContractError
@@ -243,16 +246,42 @@ def _validate_resolution(
     return None
 
 
+@lru_cache(maxsize=2)
+def native_ef_ids(root: str) -> frozenset[str]:
+    path = Path(root) / "flow_index.csv"
+    if not path.is_file():
+        return frozenset()
+    with path.open("r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f, delimiter=";")
+        if not reader.fieldnames or "FlowUUID" not in reader.fieldnames:
+            return frozenset()
+        return frozenset(
+            row["FlowUUID"] for row in reader if row.get("FlowUUID")
+        )
+
+
+def use_native(source, flow_uuid) -> bool:
+    if source.is_custom:
+        return False
+    if classify_flow_source(source.source, False) != SOURCE_SPACE_TIANGONG:
+        return False
+    # Keep the native catalog identity rule. An imported bundle also needs
+    # an exact match in the reference index when no conversion is available.
+    if source.source != "tidas_bundle_import":
+        return True
+    return flow_uuid in native_ef_ids(settings.nebula_lca_ef31_dir)
+
+
 def _resolve_for_export(
     db: Session,
-    registry: ElementaryFlowMappingRegistry,
+    registry: ElementaryFlowMappingRegistry | None,
     flow_uuid: str,
     direction: str,
 ) -> tuple[EfResolution | None, FlowRecord | None, FlowRecord | None, dict[str, Any] | None]:
     source = db.get(FlowRecord, flow_uuid)
     if source is None:
         return None, None, None, None
-    mapped = registry.resolve_mapped(flow_uuid)
+    mapped = registry.resolve_mapped(flow_uuid) if registry is not None else None
     if mapped is not None and mapped.mode == "canonical":
         mapped = EfResolution(
             source_flow_uuid=mapped.source_flow_uuid,
@@ -265,7 +294,7 @@ def _resolve_for_export(
             unit=mapped.unit,
         )
     if mapped is None:
-        if classify_flow_source(source.source, bool(source.is_custom)) == SOURCE_SPACE_TIANGONG:
+        if use_native(source, flow_uuid):
             mapped = EfResolution(
                 source_flow_uuid=flow_uuid,
                 target_flow_uuid=flow_uuid,
@@ -295,7 +324,7 @@ def _resolve_for_export(
 
 def _convert_exchange(
     db: Session,
-    registry: ElementaryFlowMappingRegistry,
+    registry: ElementaryFlowMappingRegistry | None,
     exchange: dict[str, Any],
     *,
     direction: str,
@@ -372,7 +401,9 @@ def build_ef_shadow_export_view(
     registry: ElementaryFlowMappingRegistry | None = None,
 ) -> EfShadowExportView:
     try:
-        active_registry = registry or get_elementary_flow_mapping_registry()
+        active_registry = registry
+        if active_registry is None and os.environ.get("NEBULA_CERTIFIED_GHG_MAPPING_PATH", "").strip():
+            active_registry = get_elementary_flow_mapping_registry()
     except Exception as exc:
         return EfShadowExportView(
             graph=copy.deepcopy(graph_json),
@@ -384,9 +415,9 @@ def build_ef_shadow_export_view(
         )
     result = EfShadowExportView(
         graph=copy.deepcopy(graph_json),
-        package_id=active_registry.package_id,
-        package_version=active_registry.package_version,
-        package_hash=active_registry.package_hash,
+        package_id=active_registry.package_id if active_registry is not None else "",
+        package_version=active_registry.package_version if active_registry is not None else "",
+        package_hash=active_registry.package_hash if active_registry is not None else "",
     )
     unit_factors, reference_units = build_unit_reference_maps(db)
     process_uuids: set[str] = set()

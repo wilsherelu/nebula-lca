@@ -190,6 +190,68 @@ def slim_graph_for_storage(graph_json: dict) -> dict:
 # ── Hydrate helpers ──────────────────────────────────────────────────────
 
 
+def _sync_repaired_input_units(graph, repaired):
+    def get(obj, key, default=None):
+        if obj is None:
+            return default
+        if isinstance(obj, dict):
+            return obj.get(key, default)
+        return getattr(obj, key, default)
+
+    if not repaired:
+        return
+    index = {}
+    for node in get(graph, 'nodes') or ():
+        node_id = get(node, 'id')
+        if node_id is None or node_id == '':
+            continue
+        for port in get(node, 'inputs') or ():
+            port_id = get(port, 'id')
+            if port_id is None or port_id == '':
+                continue
+            key = (node_id, port_id)
+            if key in index:
+                index[key] = None
+            else:
+                index[key] = port
+
+    for ex in get(graph, 'exchanges') or ():
+        to_node = get(ex, 'toNode')
+        if to_node is None or to_node == '':
+            continue
+        refs = []
+        for field in ('target_port_id', 'targetPortId', 'targetHandle'):
+            val = get(ex, field)
+            if val is None or val == '':
+                continue
+            if isinstance(val, str) and val.startswith('in:'):
+                val = val[3:]
+                if val == '':
+                    continue
+            refs.append(val)
+        if not refs or any(r != refs[0] for r in refs[1:]):
+            continue
+        port = index.get((to_node, refs[0]))
+        if port is None:
+            continue
+        pair = repaired.get(id(port))
+        if pair is None:
+            continue
+        old_unit, new_unit = pair
+        edge_flow = get(ex, 'flowUuid')
+        port_flow = get(port, 'flowUuid')
+        if edge_flow is None or edge_flow == '' or port_flow is None or port_flow == '':
+            continue
+        if edge_flow != port_flow:
+            continue
+        if get(ex, 'unit') != old_unit:
+            continue
+        if isinstance(ex, dict):
+            ex['unit'] = new_unit
+        else:
+            setattr(ex, 'unit', new_unit)
+
+
 def repair_impossible_flow_units(
     graph: Any,
     db: Any,
@@ -254,6 +316,7 @@ def repair_impossible_flow_units(
             units_by_group.setdefault(group, set()).add(unit)
 
     repairs: list[dict[str, str]] = []
+    repaired = {}
     for port in ports:
         get_value = port.get if isinstance(port, dict) else lambda key, default=None: getattr(port, key, default)
         flow_uuid = str(get_value("flowUuid") or get_value("flow_uuid") or "").strip()
@@ -306,6 +369,7 @@ def repair_impossible_flow_units(
             else:
                 setattr(port, "unit", default_unit)
                 setattr(port, "unitGroup", flow_group)
+            repaired[id(port)] = (current_unit, default_unit)
             repairs.append({
                 "port_id": str(get_value("id") or ""),
                 "flow_uuid": flow_uuid,
@@ -313,6 +377,7 @@ def repair_impossible_flow_units(
                 "to_unit": default_unit,
                 "unit_group": flow_group,
             })
+    _sync_repaired_input_units(graph, repaired)
     repairs.extend(repair_legacy_tidas_allocation_factors(graph, db))
     return repairs
 

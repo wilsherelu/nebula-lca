@@ -7434,3 +7434,14 @@ body,
     grid-column: 2;
   }
 }
+
+.flow-picker-results td .flow-picker-path,
+.flow-picker-results td .flow-picker-ellipsis,
+.flow-picker-results td.flow-picker-source-cell,
+.flow-picker-results td.flow-picker-source-cell small {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}

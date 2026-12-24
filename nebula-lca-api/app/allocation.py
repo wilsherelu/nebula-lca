@@ -237,11 +237,24 @@ def _conversion_factor(
     unit_group: str,
     unit: str,
 ) -> float | None:
-    if not unit_group or not unit:
+    if not unit_factor_by_group_and_name or not unit_group or not unit:
         return 1.0
-    if not unit_factor_by_group_and_name:
-        return 1.0
-    return unit_factor_by_group_and_name.get((unit_group, unit))
+
+    key = (unit_group, unit)
+    if key in unit_factor_by_group_and_name:
+        return unit_factor_by_group_and_name[key]
+
+    if unit_group == "mass":
+        alias_key = ("Units of mass", unit)
+    elif unit_group == "Units of mass":
+        alias_key = ("mass", unit)
+    else:
+        return None
+
+    if alias_key in unit_factor_by_group_and_name:
+        return unit_factor_by_group_and_name[alias_key]
+
+    return None
 
 
 def _converted_amount(

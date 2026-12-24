@@ -40,11 +40,11 @@ describe("FlowPickerDialog", () => {
     expect(screen.getByLabelText("仅显示可转换流")).toBeTruthy();
   });
 
-  it("warns when a catalog elementary flow has no exact source identity", () => {
+  it("distinguishes EF emission compartments without claiming LCIA is blocked", () => {
     render(
       <FlowPickerDialog
         language="zh" elementary
-        flows={[{flow_uuid: "flow-1", flow_name: "排放流", flow_type: "elementary_flow", default_unit: "kg", unit_group: "mass", source: "ef3.1"}]}
+        flows={[{flow_uuid: "flow-1", flow_name: "排放流", flow_type: "elementary_flow", default_unit: "kg", unit_group: "mass", source: "ef3.1", compartment: "Emissions;Emissions to air;Emissions to air, unspecified"}]}
         loading={false} error="" searchInput="" category="" categories={[]} source=""
         compatibleOnly={false} page={1} totalPages={1} total={1} refreshingFlowUuid=""
         onClose={vi.fn()} onSearchInputChange={vi.fn()} onSearch={vi.fn()}
@@ -53,6 +53,8 @@ describe("FlowPickerDialog", () => {
         displayFlowType={(value) => value}
       />,
     );
-    expect(screen.getByText("缺少精确来源版本，不能直接用于 LCIA")).toBeTruthy();
+    expect(screen.getByText("EF 3.1")).toBeTruthy();
+    expect(screen.queryByText(/不能直接用于 LCIA/)).toBeNull();
+    expect(screen.getAllByText(/空气/).length).toBeGreaterThanOrEqual(2);
   });
 });

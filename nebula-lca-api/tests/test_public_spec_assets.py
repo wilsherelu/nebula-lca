@@ -30,11 +30,11 @@ def test_public_runtime_ignores_stale_local_characterization(monkeypatch, tmp_pa
     assert solver_adapter._embedded_ef31_candidates() == [configured]
 
 
-def test_public_spec_packs_license_clean_characterization_trio() -> None:
+def test_public_spec_packs_license_clean_characterization_tables() -> None:
     text = SPEC.read_text(encoding="utf-8")
     assert 'ef31_public = solver_root / "data" / "EF3.1"' in text
     assert 'Path("data") / "ef31-characterization"' in text
-    assert 'for _name in ("flow_index.csv", "indicator_index.csv", "lcia_factors.csv"):' in text
+    assert 'for _name in ("flow_index.csv", "indicator_index.csv", "lcia_factors.csv", "regional_factors.csv"):' in text
     assert "raise FileNotFoundError(f\"Public EF3.1 characterization asset missing" in text
 
 

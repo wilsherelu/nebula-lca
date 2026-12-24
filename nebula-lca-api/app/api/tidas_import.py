@@ -807,6 +807,7 @@ async def import_tidas_bundle(
 
     bundle_flow_uuids: set[str] = set()
     staged_flow_records: dict[str, dict] = {}
+    native_versions = {}
     bundle_elementary_flow_uuids: set[str] = set()
     seen_flow_uuids_in_batch: set[str] = set()
     for source_entry, rows, parse_errors in flow_items:
@@ -827,6 +828,7 @@ async def import_tidas_bundle(
             seen_flow_uuids_in_batch.add(flow_uuid)
             bundle_flow_uuids.add(flow_uuid)
             staged_flow_records[flow_uuid] = flow_record
+            native_versions[flow_uuid] = str(row.get("source_version") or row.get("version") or "").strip()
             if str(flow_record.get("flow_type") or "") == "Elementary flow":
                 bundle_elementary_flow_uuids.add(flow_uuid)
             try:
@@ -840,6 +842,9 @@ async def import_tidas_bundle(
                     source_version=TG_VERSION,
                 )
                 restore_bundle_flow_snapshots(db, flow_uuid, row.get("json_tg_flow_versions"))
+                for version_row in row.get("json_tg_flow_versions") or []:
+                    if version_row.get("source_namespace") == "interoperability_tidas":
+                        native_versions[(flow_uuid, version_row["source_version"])] = version_row
             except ValueError as exc:
                 report["failed"] += 1
                 report["errors"].append(f"{source_entry}: {exc}")
@@ -1035,6 +1040,14 @@ async def import_tidas_bundle(
             db.flush()
             report["created_projects"].append({"project_id": str(model_row.id), "name": str(model_row.name)})
             if graph_json is not None:
+                try:
+                    _store_native_flow_versions(db, graph_json, staged_flow_records, native_versions)
+                except ValueError as exc:
+                    db.rollback()
+                    raise HTTPException(
+                        status_code=422,
+                        detail={"code": "NATIVE_FLOW_SNAPSHOT_CONFLICT", "message": str(exc)},
+                    ) from exc
                 _create_version(
                     db=db,
                     project_id=model_row.id,
@@ -1074,3 +1087,67 @@ def get_tidas_import_report(job_id: str, db: Session = Depends(get_db)) -> Tidas
         raise HTTPException(status_code=404, detail={"code": "IMPORT_REPORT_NOT_FOUND", "message": f"report not found: {job_id}"})
     result_json = row.result_json if isinstance(row.result_json, dict) else {}
     return TidasImportReportResponse.model_validate(result_json)
+
+
+def _store_native_flow_versions(db, graph, records, versions):
+    from ..services.flow_versions import create_flow_version_snapshot
+    mapping = {
+        "flowPropertyUuid": "tidas_flow_property_uuid",
+        "flowPropertyVersion": "tidas_flow_property_version",
+        "unitGroupUuid": "tidas_unit_group_uuid",
+        "unitGroupVersion": "tidas_unit_group_version",
+    }
+    seen = {}
+    for node in graph.get("nodes") or []:
+        for kind in ("inputs", "outputs", "emissions"):
+            for port in node.get(kind) or []:
+                meta = port.get("metadata") or {}
+                if meta.get("conversion_action") != "native_identity_preserved":
+                    continue
+                namespace = port.get("flowSourceNamespace")
+                if namespace != "interoperability_tidas":
+                    continue
+                uuid = port.get("flowUuid")
+                if uuid not in records:
+                    raise ValueError(f"flowUuid {uuid!r} not in records")
+
+                version = port.get("flowVersion")
+                bundled = versions.get((uuid, version))
+                if bundled is not None:
+                    for src, dst in mapping.items():
+                        port_value = port.get(src)
+                        bundled_value = bundled.get(dst.removeprefix("tidas_"))
+                        if not port_value or not bundled_value or port_value != bundled_value:
+                            raise ValueError("Bundled identity mismatch")
+                    continue
+                if not version or version != versions.get(uuid):
+                    raise ValueError(
+                        f"invalid flowVersion {version!r} for flowUuid {uuid!r}, expected {versions.get(uuid)!r}"
+                    )
+
+                record = dict(records[uuid])
+                pairs = {}
+                for port_key, record_key in mapping.items():
+                    value = port.get(port_key)
+                    if value is None or value == "":
+                        raise ValueError(f"port missing {port_key!r} for flowUuid {uuid!r}")
+                    existing = record.get(record_key)
+                    if existing not in (None, "") and existing != value:
+                        raise ValueError(
+                            f"conflict on {record_key!r} for flowUuid {uuid!r}: "
+                            f"record has {existing!r}, port has {value!r}"
+                        )
+                    pairs[record_key] = value
+                if uuid in seen:
+                    if seen[uuid] != pairs:
+                        raise ValueError("Conflicting flow properties")
+                    continue
+                seen[uuid] = pairs
+                record.update(pairs)
+
+                create_flow_version_snapshot(
+                    db,
+                    flow_record=record,
+                    source_namespace=namespace,
+                    source_version=version,
+                )

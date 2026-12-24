@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from app.core.regional import load_regional
 from app.core.matrix_builder import (
     _build_matrix,
     _canonical_ef31_indicator_info,
@@ -23,6 +24,7 @@ class _RuntimeFingerprint:
     flow_index: Tuple[int, int]
     indicator_index: Tuple[int, int]
     factors: Tuple[int, int]
+    regional: Optional[Tuple[int, int]]
 
 
 @dataclass
@@ -32,6 +34,7 @@ class _RuntimeSource:
     flow_uuid_to_index: Dict[str, int]
     indicator_ids: List[int]
     indicator_lookup: Dict[int, dict]
+    regional: dict
     factors_by_flow_index: Dict[int, List[Tuple[int, float]]]
 
 
@@ -94,6 +97,7 @@ class Ef31RuntimeCache:
             seen_dirs.add(path)
             existing_dirs.append(path)
 
+        regional = {}
         canonical_order: List[str] = []
         canonical_lookup: Dict[str, dict] = {}
         canonical_entries: Dict[Tuple[str, str], float] = {}
@@ -119,6 +123,7 @@ class Ef31RuntimeCache:
             lookup = pack.get("indicator_lookup", {})
             c_matrix = pack.get("C", {})
 
+            candidates = {(e["row"], e["col"]): e["values"] for e in c_matrix.get("regional", [])}
             for row_id in c_matrix.get("rows", []) or []:
                 info = lookup.get(row_id, {})
                 canonical_key = _canonical_ef31_indicator_key(info)
@@ -145,6 +150,8 @@ class Ef31RuntimeCache:
                 if key in canonical_entries:
                     continue
                 canonical_entries[key] = value
+                if (row_id, flow_uuid) in candidates:
+                    regional[key] = candidates[row_id, flow_uuid]
 
         b_flow_ids = b_matrix.get("rows", []) or []
         missing = [flow_uuid for flow_uuid in b_flow_ids if flow_uuid not in runtime_flow_uuids]
@@ -170,7 +177,13 @@ class Ef31RuntimeCache:
         }
 
         return {
-            "C": _build_matrix(row_ids, b_flow_ids, c_entries_by_index),
+            "C": {
+                **_build_matrix(row_ids, b_flow_ids, c_entries_by_index),
+                "regional": [
+                    {"row": canonical_index[key], "col": uid, "values": values}
+                    for (key, uid), values in regional.items()
+                ],
+            },
             "indicator_lookup": indicator_lookup,
             "matched_flow_uuids": matched_flow_uuids,
             "runtime_flow_uuids": runtime_flow_uuids,
@@ -201,6 +214,7 @@ def _fingerprint_runtime(ef_dir: str) -> _RuntimeFingerprint:
     return _RuntimeFingerprint(
         flow_index=_file_fingerprint(root / "flow_index.csv"),
         indicator_index=_file_fingerprint(root / "indicator_index.csv"),
+        regional=_file_fingerprint(root / "regional_factors.csv") if (root / "regional_factors.csv").is_file() else None,
         factors=_file_fingerprint(root / "lcia_factors.csv"),
     )
 
@@ -277,6 +291,7 @@ def _load_runtime_source(ef_dir: str, fingerprint: _RuntimeFingerprint) -> _Runt
                 factors_by_flow_index.setdefault(flow_idx, []).append((indicator_idx, coeff))
 
     return _RuntimeSource(
+        regional=load_regional(root, factors_by_flow_index),
         path=ef_dir,
         fingerprint=fingerprint,
         flow_uuid_to_index=flow_uuid_to_index,
@@ -323,7 +338,15 @@ def _build_source_c_matrix(
         issues.append(f"EF3.1 missing {len(missing)} flow_uuids from B matrix")
 
     return {
-        "C": _build_matrix(indicator_ids, b_flow_ids, c_entries),
+        "C": {
+            **_build_matrix(indicator_ids, b_flow_ids, c_entries),
+            "regional": [
+                {"row": row, "col": uid, "values": values}
+                for idx, uid in flow_index_to_uuid.items()
+                for row, values in source.regional.get(idx, {}).items()
+                if row in indicator_id_set
+            ],
+        },
         # Sparse matrices omit zeros, but coverage/provenance must retain explicit zero rows.
         "factor_entries": [
             {"row": row, "col": flow_uuid, "value": value}

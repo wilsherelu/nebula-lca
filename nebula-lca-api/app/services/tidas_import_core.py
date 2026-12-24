@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 
 from ..models import DebugDiagnostic, FlowRecord, FlowVersionRecord, Model, ReferenceProcess, UnitDefinition, UnitGroup
 from ..tidas_export import _tidas_uuid
-from ..tidas_reference import build_tidas_unit_group_dataset, load_tidas_reference_seed
+from ..tidas_reference import build_tidas_unit_group_dataset, get_tidas_flow_property_reference, load_tidas_reference_seed
 from ..schemas import (
     FilteredExchangeEvidence,
     HybridGraph,
@@ -329,12 +329,12 @@ def _extract_tidas_flow_record(row: dict) -> tuple[dict | None, str | None]:
     flow_dataset = _extract_dataset(row, "flowDataSet")
     info = flow_dataset.get("flowInformation") if isinstance(flow_dataset.get("flowInformation"), dict) else {}
     data_info = info.get("dataSetInformation") if isinstance(info.get("dataSetInformation"), dict) else {}
-    flow_uuid = _safe_str(data_info.get("UUID") or data_info.get("common:UUID") or row.get("uuid") or row.get("id"))
+    flow_uuid = _safe_str(data_info.get("UUID") or data_info.get("common:UUID") or row.get("uuid") or row.get("id") or row.get("flow_uuid"))
     if not flow_uuid:
         return None, "flow missing UUID/id"
     name_zh, name_en = _extract_ilcd_name(data_info.get("name") or data_info.get("common:name"))
-    flow_name = _safe_str(name_zh or name_en or row.get("name") or flow_uuid)
-    flow_name_en = _safe_str(name_en or row.get("name_en"))
+    flow_name = _safe_str(name_zh or name_en or row.get("name") or row.get("flow_name") or flow_uuid)
+    flow_name_en = _safe_str(name_en or row.get("name_en") or row.get("flow_name_en"))
     classification = info.get("classificationInformation") if isinstance(info.get("classificationInformation"), dict) else {}
     # The native package stores scientific categories inside dataSetInformation.
     # Generic product classifications (including old export placeholders) are not compartments.
@@ -356,8 +356,8 @@ def _extract_tidas_flow_record(row: dict) -> tuple[dict | None, str | None]:
         flow_type = _safe_str(row.get("flow_type"))
     if not flow_type:
         flow_type = "Elementary flow" if scientific else "Product flow"
-    default_unit = _safe_str(row.get("default_unit"))
-    unit_group = _safe_str(row.get("unit_group"))
+    default_unit = _safe_str(row.get("default_unit") or row.get("json_tg_reference_unit"))
+    unit_group = _safe_str(row.get("unit_group") or info.get("unitGroup"))
     inferred_unit, inferred_group = _infer_unit_defaults_from_flow_dataset(flow_dataset)
     if not default_unit or not unit_group:
         default_unit = default_unit or inferred_unit
@@ -376,6 +376,19 @@ def _extract_tidas_flow_record(row: dict) -> tuple[dict | None, str | None]:
     flow_property_version = ""
     reference_property = _reference_flow_property(flow_dataset)
     ref = reference_property.get("referenceToFlowPropertyDataSet") if isinstance(reference_property, dict) else None
+    if row.get("flow_uuid") and not info:
+        # Use the same canonical representation as the self-contained exporter
+        # before creating the immutable snapshot of a flat flow.
+        if flow_type == "Intermediate product":
+            flow_type = "Product flow"
+        if ref is None and row.get("flow_property_uuid"):
+            ref = {"@refObjectId": row["flow_property_uuid"]}
+        elif (
+            ref is None and not row.get("flow_property_version")
+            and row.get("default_unit") == "kg"
+            and row.get("unit_group") in ("Mass units", "Units of mass")
+        ):
+            ref = get_tidas_flow_property_reference(unit_group)
     if isinstance(ref, dict):
         flow_property_uuid = _safe_str(ref.get("@refObjectId") or ref.get("refObjectId"))
         flow_property_version = _safe_str(ref.get("@version") or ref.get("version"))
@@ -545,6 +558,53 @@ def _reference_flow_uuid_from_quantitative_reference(
     return None, warnings
 
 
+def _process_location(row: dict, info: dict, payload: dict) -> str:
+    def _text(value):
+        if isinstance(value, str):
+            text = value.strip()
+            return text or None
+        if isinstance(value, dict):
+            for key in ("@location", "location", "#text"):
+                text = _text(value.get(key))
+                if text:
+                    return text
+        return None
+
+    def _from_section(section):
+        if not isinstance(section, dict):
+            return None
+        geography = section.get("geography")
+        if not isinstance(geography, dict):
+            return None
+        text = _text(geography.get("locationOfOperationSupplyOrProduction"))
+        if text:
+            return text
+        return _text(geography.get("location")) or _text(geography.get("@location"))
+
+    if isinstance(row, dict):
+        dataset = row.get("processDataSet")
+        if isinstance(dataset, dict):
+            text = _from_section(dataset.get("processInformation"))
+            if text:
+                return text
+
+    text = _from_section(info)
+    if text:
+        return text
+
+    if isinstance(payload, dict):
+        text = _text(payload.get("location"))
+        if text:
+            return text
+
+    if isinstance(row, dict):
+        text = _text(row.get("location"))
+        if text:
+            return text
+
+    return ""
+
+
 def _extract_tidas_process_record(row: dict) -> tuple[dict | None, str | None]:
     payload = _payload_from_row(row)
     process_dataset = _extract_dataset(row, "processDataSet")
@@ -563,6 +623,9 @@ def _extract_tidas_process_record(row: dict) -> tuple[dict | None, str | None]:
         return None, str(exc)
     if simplified:
         process_uuid = _safe_str(payload.get("process_uuid") or payload.get("id") or row.get("id"))
+        original = _safe_str(payload.get("originalProcessId"))
+        if original and _tidas_uuid(original) == dataset_uuid == process_uuid:
+            process_uuid = original
         if not process_uuid:
             return None, "process missing UUID/id"
         return {
@@ -572,7 +635,7 @@ def _extract_tidas_process_record(row: dict) -> tuple[dict | None, str | None]:
             "process_name": _safe_str(payload.get("process_name") or payload.get("name") or row.get("name") or process_uuid),
             "process_name_zh": _safe_str(payload.get("process_name_zh") or payload.get("process_name") or row.get("name")),
             "process_name_en": _safe_str(payload.get("process_name_en") or payload.get("process_name") or row.get("name")),
-            "location": _safe_str(payload.get("location")),
+            "location": _process_location(row, info, payload),
             "reference_flow_internal_id": _safe_str(payload.get("reference_flow_internal_id")),
             "reference_flow_source_uuid": _safe_str(payload.get("reference_flow_uuid") or payload.get("reference_flow_source_uuid")),
             "reference_flow_source_name": _safe_str(payload.get("reference_flow_source_name")),
@@ -582,11 +645,7 @@ def _extract_tidas_process_record(row: dict) -> tuple[dict | None, str | None]:
     if not process_uuid:
         return None, "process missing UUID/id"
     name_zh, name_en = _extract_ilcd_process_name(data_info.get("name") or data_info.get("common:name"))
-    geography = info.get("geography") if isinstance(info.get("geography"), dict) else {}
-    location_value = geography.get("locationOfOperationSupplyOrProduction") or row.get("location")
-    if isinstance(location_value, dict):
-        location_value = location_value.get("@location") or location_value.get("location") or location_value.get("#text")
-    location = _safe_str(location_value)
+    location = _process_location(row, info, payload)
     quant = info.get("quantitativeReference") if isinstance(info.get("quantitativeReference"), dict) else {}
     ref_id = _tidas_identifier(quant, "referenceToReferenceFlow", "reference_flow_internal_id")
     return {
@@ -639,7 +698,13 @@ def _adapt_embedded_nebula_graph(value: object, *, validate_bindings: bool = Fal
             raise ValueError("embedded Nebula node must be an object")
         if node.get("unresolved_ports") or node.get("published_model_reference"):
             raise ValueError("embedded Nebula graph uses unresolved ports or a published model reference")
+        if node.get("node_kind") == "unit_process" and node.get("import_mode") == "editable_tidas_copy":
+            node["import_mode"] = "editable_clone"
         if node.get("lci_role") == "":
+            node.pop("lci_role")
+        if node.get("node_kind") == "unit_process" and node.get("mode") == "foreground":
+            node["mode"] = "normalized"
+        if node.get("node_kind") == "unit_process" and node.get("lci_role") in ("unit_process", "foreground"):
             node.pop("lci_role")
         if isinstance(node.get("position"), dict) and isinstance(node.get("id"), str):
             positions[node["id"]] = node["position"]
@@ -656,6 +721,8 @@ def _adapt_embedded_nebula_graph(value: object, *, validate_bindings: bool = Fal
                     raise ValueError("embedded Nebula graph has an incomplete port")
                 port_type = _safe_str(port.get("type"))
                 port["type"] = port_types.get(port_type, port_type)
+                if port.get("unit") == "kg" and port.get("unitGroup") == "Mass units":
+                    port["unitGroup"] = "Units of mass"
                 if port.get("showOnNode") is None:
                     port.pop("showOnNode", None)
                 for source, target in (
@@ -674,12 +741,27 @@ def _adapt_embedded_nebula_graph(value: object, *, validate_bindings: bool = Fal
             reference = reference_ports[0]
             node.setdefault("reference_product_flow_uuid", reference.get("flowUuid"))
             node.setdefault("reference_product_direction", reference.get("direction"))
+            # An embedded project explicitly identifies co-products. Preserve
+            # quantity allocation when the generic TIDAS repair runs on reopen.
+            if validate_bindings and reference.get("direction") == "output":
+                for port in node["outputs"]:
+                    if (
+                        port is not reference and port.get("type") == "technosphere"
+                        and port.get("isProduct") is True
+                        and port.get("allocationFactor") is None
+                        and port.get("allocationBasis") is None
+                    ):
+                        port["allocationBasis"] = {"method": "quantity"}
     if positions:
         metadata["node_positions"] = positions
     for edge in _as_list(graph.get("exchanges")):
         if isinstance(edge, dict):
             edge_type = _safe_str(edge.get("type"))
             edge["type"] = port_types.get(edge_type, edge_type)
+            if edge.get("quantityMode") == "linear":
+                edge["quantityMode"] = "single"
+            if edge.get("allocation") == "":
+                edge.pop("allocation")
     validated = HybridGraph.model_validate(graph)
     if validate_bindings:
         try:
@@ -818,6 +900,13 @@ def _extract_tidas_model_record(row: dict, *, project_extension: dict | None = N
         error = _xflow_identity_error(model_instances, xflow_nodes, xflow_edges)
         if error:
             return None, error
+        if json_tg.get("submodels") and row.get("process_instances"):
+            xflow = _restore_xflow_node_ids(xflow, _as_list(row["process_instances"]))
+            xflow_nodes = [item for item in _as_list(xflow.get("nodes")) if isinstance(item, dict)]
+            xflow_edges = [item for item in _as_list(xflow.get("edges")) if isinstance(item, dict)]
+            error = _xflow_identity_error(model_instances, xflow_nodes, xflow_edges)
+            if error:
+                return None, error
     target_edited = False
     added_cells = []
     if graph and xflow_nodes and graph == json_tg.get("graph") and not project_extension:
@@ -994,6 +1083,100 @@ def _restore_target(record: dict, graph: dict, node: dict, multiplier: object, *
             })
 
 
+def _restore_native_port_identity(graph: dict) -> None:
+    if not isinstance(graph, dict):
+        return
+    nodes = graph.get("nodes")
+    if isinstance(nodes, dict):
+        nodes = list(nodes.values())
+    elif isinstance(nodes, tuple):
+        nodes = list(nodes)
+    if not isinstance(nodes, list):
+        return
+
+    def blank(value):
+        return value is None or (isinstance(value, str) and not value.strip())
+
+    def text(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    fields = (
+        ("conversion_source_namespace", "flowSourceNamespace", "flow_source_namespace"),
+        ("conversion_source_flow_version", "flowVersion", "flow_version"),
+        ("conversion_source_flow_property_uuid", "flowPropertyUuid", "flow_property_uuid"),
+        ("conversion_source_flow_property_version", "flowPropertyVersion", "flow_property_version"),
+        ("conversion_source_unit_group_uuid", "unitGroupUuid", "unit_group_uuid"),
+        ("conversion_source_unit_group_version", "unitGroupVersion", "unit_group_version"),
+    )
+
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        for section in ("inputs", "outputs", "emissions"):
+            container = node.get(section)
+            if isinstance(container, dict):
+                if "type" in container or "metadata" in container:
+                    ports = [container]
+                else:
+                    ports = [p for p in container.values() if isinstance(p, dict)]
+            elif isinstance(container, (list, tuple)):
+                ports = [p for p in container if isinstance(p, dict)]
+            else:
+                continue
+            for port in ports:
+                if port.get("type") not in ("technosphere", "biosphere"):
+                    continue
+                meta = port.get("metadata")
+                if not isinstance(meta, dict):
+                    continue
+                if meta.get("conversion_action") != "native_identity_preserved":
+                    continue
+                if meta.get("conversion_source_namespace") != "interoperability_tidas":
+                    continue
+                source_uuid = meta.get("conversion_source_flow_uuid")
+                if not text(source_uuid):
+                    continue
+                existing_uuids = [
+                    port[a] for a in ("flowUuid", "flow_uuid")
+                    if a in port and not blank(port[a])
+                ]
+                if not existing_uuids or any(v != source_uuid for v in existing_uuids):
+                    continue
+
+                values = {}
+                ok = True
+                for key, camel, snake in fields:
+                    value = meta.get(key)
+                    if not text(value):
+                        ok = False
+                        break
+                    existing = [
+                        port[a] for a in (camel, snake)
+                        if a in port and not blank(port[a])
+                    ]
+                    if any(v != value for v in existing):
+                        ok = False
+                        break
+                    values[camel] = value
+                if not ok:
+                    continue
+
+                resolved = meta.get("conversion_source_resolved_unit_group_version")
+                if not blank(resolved) and resolved != values["unitGroupVersion"]:
+                    continue
+
+                if blank(port.get("flowUuid")):
+                    port["flowUuid"] = source_uuid
+                if "flow_uuid" in port and blank(port["flow_uuid"]):
+                    port["flow_uuid"] = source_uuid
+                for _, camel, snake in fields:
+                    value = values[camel]
+                    if blank(port.get(camel)):
+                        port[camel] = value
+                    if snake in port and blank(port[snake]):
+                        port[snake] = value
+
+
 def _build_tidas_graph_from_model_record(
     *,
     db: Session,
@@ -1011,6 +1194,7 @@ def _build_tidas_graph_from_model_record(
             )
             if graph_json is None:
                 return None, unresolved
+        _restore_native_port_identity(graph_json)
         repair_tidas_product_flags(graph_json)
         if edited:
             _restore_xflow_target(db, model_record, graph_json)
@@ -1121,6 +1305,28 @@ def _build_tidas_graph_from_model_record(
     if not nodes:
         return None, unresolved
     return {"functionalUnit": "1 unit", "nodes": nodes, "exchanges": [], "metadata": {"source": "tidas_import"}}, unresolved
+
+
+def _restore_xflow_node_ids(xflow: dict, instances: list[dict]) -> dict:
+    """Map lifecycle instance IDs back to the editable graph without modifying the source."""
+    aliases = {
+        str(item["internal_id"]): item["node_id"]
+        for item in instances
+        if isinstance(item, dict) and "internal_id" in item
+        and isinstance(item.get("node_id"), str) and item["node_id"]
+    }
+    restored = copy.deepcopy(xflow)
+    for cell in _as_list(restored.get("nodes")):
+        if isinstance(cell, dict) and isinstance(cell.get("id"), str):
+            cell["id"] = aliases.get(cell["id"], cell["id"])
+    for edge in _as_list(restored.get("edges")):
+        if not isinstance(edge, dict):
+            continue
+        for key in ("source", "target"):
+            end = edge.get(key)
+            if isinstance(end, dict) and isinstance(end.get("cell"), str):
+                end["cell"] = aliases.get(end["cell"], end["cell"])
+    return restored
 
 
 def _xflow_identity_error(instances: list[dict], nodes: list[dict], edges: list[dict]) -> str | None:

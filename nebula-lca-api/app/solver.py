@@ -236,6 +236,7 @@ def to_tiangong_like(
             {
                 "process_uuid": node.process_uuid,
                 "process_name": node.name,
+                "location": node.location,
                 "reference_product_flow_uuid": reference_exchange_id,
                 "node_kind": node.node_kind,
                 "mode": node.mode,

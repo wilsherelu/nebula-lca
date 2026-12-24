@@ -1991,6 +1991,22 @@ def _ensure_flow_catalog_fts_triggers(*, db: Session | None = None) -> dict:
     except Exception as exc:
         return {"executed": False, "error": str(exc)}
 
+def catalog_complete(db, data_root, ef_dir):
+    uuids = {r[0] for r in db.query(FlowRecord.flow_uuid)}
+
+    with open(Path(ef_dir) / "flow_index.csv", newline="", encoding="utf-8") as f:
+        reader = csv.reader(f, delimiter=";")
+        next(reader, None)
+        index_flows = {row[1] for row in reader if len(row) > 1}
+
+    with open(Path(data_root) / "intermediate_flows_sample.csv", newline="", encoding="utf-8") as f:
+        reader = csv.reader(f)
+        next(reader, None)
+        sample_flows = {row[0] for row in reader if row}
+
+    return index_flows.issubset(uuids), sample_flows.issubset(uuids)
+
+
 def _bootstrap_reference_data_if_needed(*, db: Session) -> None:
     selected_profile = os.getenv("NEBULA_REFERENCE_BOOTSTRAP_PROFILE", "").strip()
     if selected_profile:
@@ -2024,7 +2040,13 @@ def _bootstrap_reference_data_if_needed(*, db: Session) -> None:
     )
     existing_reference_process_count = db.query(func.count(ReferenceProcess.process_uuid)).scalar() or 0
 
-    if existing_unit_count:
+    full_catalog = os.getenv("NEBULA_FULL_CATALOG") == "1"
+    if full_catalog:
+        elementary_ready, intermediate_ready = catalog_complete(db, data_root, settings.nebula_lca_ef31_dir)
+    else:
+        elementary_ready, intermediate_ready = bool(existing_elementary_count), bool(existing_intermediate_count)
+
+    if existing_unit_count and not full_catalog:
         print(f"[startup-bootstrap] skipped unit groups: existing_units={existing_unit_count}")
     elif not unit_groups_path.exists():
         print(f"[startup-bootstrap] unit group source not found: {unit_groups_path}")
@@ -2032,6 +2054,7 @@ def _bootstrap_reference_data_if_needed(*, db: Session) -> None:
         result = import_unit_groups_from_excel(
             db,
             file_path=str(unit_groups_path),
+            preserve_existing=full_catalog,
             replace_existing=False,
         )
         print(
@@ -2040,7 +2063,7 @@ def _bootstrap_reference_data_if_needed(*, db: Session) -> None:
             f"units_inserted={result.get('units_inserted', 0)}"
         )
 
-    if existing_elementary_count:
+    if elementary_ready:
         print(f"[startup-bootstrap] skipped elementary flows: existing={existing_elementary_count}")
     elif not elementary_flows_path.exists():
         print(f"[startup-bootstrap] elementary flow source not found: {elementary_flows_path}")
@@ -2060,7 +2083,7 @@ def _bootstrap_reference_data_if_needed(*, db: Session) -> None:
             f"inserted={result.get('inserted', 0)} updated={result.get('updated', 0)}"
         )
 
-    if existing_intermediate_count:
+    if intermediate_ready:
         print(f"[startup-bootstrap] skipped intermediate flows: existing={existing_intermediate_count}")
     elif not intermediate_flows_path.exists():
         print(f"[startup-bootstrap] intermediate flow source not found: {intermediate_flows_path}")

@@ -1049,6 +1049,7 @@ const collectBalancedWarningsForCanvas = (
   >();
 
   for (const edge of canvas.edges) {
+    if (edge.data?.quantityMode === "dual") continue;
     const sourceNode = nodeById.get(edge.source);
     const targetNode = nodeById.get(edge.target);
     if (!sourceNode || !targetNode) {

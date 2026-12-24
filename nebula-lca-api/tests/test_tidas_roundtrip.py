@@ -92,6 +92,21 @@ def _seed_basic_catalog(db) -> None:
     invalidate_management_caches(projects=True, flows=True, reference_processes=True, stats=True)
 
 
+def test_product_category_is_not_an_environmental_compartment():
+    from app.tidas_export import ExportReport, _build_flow_data
+
+    with _db.SessionLocal() as db:
+        _seed_basic_catalog(db)
+        db.get(FlowRecord, "flow-chemical-a").compartment = "product"
+        db.flush()
+        report = ExportReport()
+        product = _build_flow_data(db, "flow-chemical-a", report)["flowDataSet"]["flowInformation"]
+        emission = _build_flow_data(db, CO2_FOSSIL_UUID, report)["flowDataSet"]["flowInformation"]
+        assert product["flowType"] == "Product flow"
+        assert "compartment" not in product
+        assert emission["compartment"] == "air"
+
+
 def _create_project_with_graph(client, db, graph: dict, name: str = "Test Project") -> str:
     """Helper: create a project and a version, return project_id."""
     resp = client.post("/api/projects", json={
@@ -352,6 +367,7 @@ class TestTidasExport:
 
             info = process_data["processDataSet"]["processInformation"]
             assert info["geography"]["locationOfOperationSupplyOrProduction"]["@location"] == "CN-SH"
+            assert process_data["json_tg"]["location"] == "CN-SH"
             assert info["time"]["common:referenceYear"] == 2024
             assert info["time"]["common:timeRepresentativenessDescription"][0]["#text"] == "2024 operating data"
             assert info["technology"]["technologyDescriptionAndIncludedProcesses"][0]["#text"] == "Batch process"
@@ -416,7 +432,13 @@ class TestTidasExport:
                 tables = {entry["table"] for entry in manifest["entries"]}
                 assert {"flowproperties", "unitgroups", "sources", "contacts"} <= tables
                 for entry in manifest["entries"]:
-                    if entry["table"] in {"flowproperties", "unitgroups", "sources", "contacts"}:
+                    if entry["table"] in {"flowproperties", "unitgroups"}:
+                        document = json.loads(zf.read(entry["file_path"]))
+                        dataset = next(iter(document.values()))
+                        publication = dataset["administrativeInformation"]["publicationAndOwnership"]
+                        assert entry["version"] == publication["common:dataSetVersion"]
+                        assert entry["file_path"] == f'{entry["table"]}/{entry["id"]}_{entry["version"]}.json'
+                    elif entry["table"] in {"sources", "contacts"}:
                         assert entry["file_path"].endswith("_01.01.000.json")
         finally:
             db.close()
@@ -778,8 +800,13 @@ class TestTidasExport:
             assert "connections" not in instances[1]
             canvas = model_data["json_tg"]["xflow"]
             edge, = canvas["edges"]
-            assert edge["source"] == {"cell": "np-a", "port": "out-product"}
-            assert edge["target"] == {"cell": "np-b", "port": "in-product"}
+            assert edge["source"] == {"cell": "0", "port": "out-product"}
+            assert edge["target"] == {"cell": "1", "port": "in-product"}
+            assert edge["data"]["connection"]["outputExchange"]["downstreamProcess"]["@id"] == "1"
+            assert [item["node_id"] for item in model_data["process_instances"]] == ["np-a", "np-b"]
+            assert [(item["instanceId"], item["id"]) for item in model_data["json_tg"]["submodels"]] == [
+                (item["@dataSetInternalID"], item["referenceToProcess"]["@refObjectId"]) for item in instances
+            ]
             assert edge["data"]["connection"]["outputExchange"]["@flowUUID"] == CHEMICAL_A_UUID
             supplier, consumer = canvas["nodes"]
             for cell, instance in zip((supplier, consumer), instances):
