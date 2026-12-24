@@ -1577,7 +1577,7 @@ export function ProjectManagement(props: Props) {
   const [tidasImportOpen, setTidasImportOpen] = useState(false);
   const [tidasImportKind, setTidasImportKind] = useState<TidasImportKind>("models");
   const [tidasExportOpen, setTidasExportOpen] = useState(false);
-  const [exportTargetProject, setExportTargetProject] = useState<{ projectId: string; projectName: string; latestVersion: number | null } | null>(null);
+  const [exportTargetProject, setExportTargetProject] = useState<{ projectId: string; projectName: string; latestVersion: number | null; bundleMode: "tiangong_reference_hybrid" | "self_contained" } | null>(null);
   const [ptsPublishTarget, setPtsPublishTarget] = useState<{ projectId: string; projectName: string } | null>(null);
   const [exportPreviewBusy, setExportPreviewBusy] = useState(false);
   const [exportPreview, setExportPreview] = useState<TidasExportPreviewResponse | null>(null);
@@ -1710,8 +1710,8 @@ export function ProjectManagement(props: Props) {
     }
   };
 
-  const openTidasExport = async (projectId: string, projectName: string, latestVersion: number | null) => {
-    setExportTargetProject({ projectId, projectName, latestVersion });
+  const openTidasExport = async (projectId: string, projectName: string, latestVersion: number | null, bundleMode: "tiangong_reference_hybrid" | "self_contained" = "tiangong_reference_hybrid") => {
+    setExportTargetProject({ projectId, projectName, latestVersion, bundleMode });
     setExportPreview(null);
     setExportPreviewBusy(true);
     setTidasExportOpen(true);
@@ -1722,6 +1722,7 @@ export function ProjectManagement(props: Props) {
         body: JSON.stringify({
           project_id: projectId,
           version: latestVersion ?? undefined,
+          bundle_mode: bundleMode,
         }),
       });
       if (!resp.ok) {
@@ -1766,6 +1767,7 @@ export function ProjectManagement(props: Props) {
         body: JSON.stringify({
           project_id: exportTargetProject.projectId,
           version: exportTargetProject.latestVersion ?? undefined,
+          bundle_mode: exportTargetProject.bundleMode,
           display_lang: uiLanguage,
         }),
       });
@@ -2534,6 +2536,9 @@ export function ProjectManagement(props: Props) {
                           <button type="button" className="pm-link-btn" onClick={() => void openTidasExport(row.projectId, row.projectName, row.latestVersion)} disabled={!row.latestVersion}>
                             {zh ? "TIDAS" : "TIDAS"}
                           </button>
+                          <button type="button" className="pm-link-btn" onClick={() => void openTidasExport(row.projectId, row.projectName, row.latestVersion, "self_contained")} disabled={!row.latestVersion}>
+                            {zh ? "自包含 ZIP" : "Self-contained ZIP"}
+                          </button>
                           <button type="button" className="pm-link-btn" onClick={() => void downloadNativeBundle(row)}>
                             {zh ? "备份" : "Backup"}
                           </button>
@@ -2601,6 +2606,9 @@ export function ProjectManagement(props: Props) {
                                 </button>
                                 <button type="button" className="pm-link-btn" onClick={() => void openTidasExport(row.projectId, row.projectName, row.latestVersion)} disabled={!row.latestVersion}>
                                   {zh ? "TIDAS" : "TIDAS"}
+                                </button>
+                                <button type="button" className="pm-link-btn" onClick={() => void openTidasExport(row.projectId, row.projectName, row.latestVersion, "self_contained")} disabled={!row.latestVersion}>
+                                  {zh ? "自包含 ZIP" : "Self-contained ZIP"}
                                 </button>
                                 <button type="button" className="pm-link-btn" onClick={() => void downloadNativeBundle(row)}>
                                   {zh ? "备份" : "Backup"}
