@@ -1,3 +1,4 @@
+import { canDefineProduct, defaultProductRole } from "./productRole";
 import { getApiBase } from "../../apiBase";
 import type { Node } from "@xyflow/react";
 import { useEffect, useMemo, useState } from "react";
@@ -1929,6 +1930,8 @@ export function NodeInspector({
       ]))
       : null;
     const newPort = inheritedIdentity ? { ...catalogPort, ...inheritedIdentity } : catalogPort;
+    const role = defaultProductRole(direction, isElementary, isWasteFlowType(flow.flow_type), catalogPort.amount, node.data.outputs.some(port => port.isProduct && matchesProductReference(node.data,port)));
+    if (!marketProcess && !isLciDatasetNode(node)) newPort.isProduct = role.isProduct;
     if (marketProcess && !isInput && !isElementary) {
       replaceMarketOutputFlow(node.id, {
         flowUuid: newPort.flowUuid,
@@ -2050,6 +2053,7 @@ export function NodeInspector({
           data: {
             ...current.data,
             outputs: [...current.data.outputs, newPort],
+            ...(role.isReferenceProduct ? {referenceProduct:newPort.name,referenceProductFlowUuid:newPort.flowUuid,referenceProductDirection:"output" as const}:{}),
           },
         };
       }
@@ -2121,6 +2125,7 @@ export function NodeInspector({
     return outgoing.map((edge) => nodes.find((n) => n.id === edge.target)?.data.name).filter(Boolean) as string[];
   };
 
+  const eligible = (port: FlowPort, direction: "input" | "output") => canDefineProduct(direction, port.type==="biosphere", [port.metadata?.flow_subtype,port.metadata?.flowSubtype,port.metadata?.flow_type,port.metadata?.flowType,flowTypeByUuid[port.flowUuid]].some(isWasteFlowType), port.amount);
   const isReferenceProductPort = (port: FlowPort, _direction: AssocDirection): boolean => Boolean(port.isProduct);
 
   const getProductUnitGroupMismatches = (outputs: FlowPort[]): string[] => {
@@ -2418,7 +2423,7 @@ export function NodeInspector({
                     : (port) => (
                       <Checkbox
                         checked={isReferenceProductPort(port, "input")}
-                        disabled={importedLocked || marketProcess}
+                        disabled={importedLocked || marketProcess || (!port.isProduct && !eligible(port,"input"))}
                         ariaLabel={t("定义为产品", "Define as product")}
                         onCheckedChange={(checked) => applyProductToggle("input", port.id, checked)}
                       />
@@ -2588,7 +2593,7 @@ export function NodeInspector({
                   return (
                     <Checkbox
                       checked={checked}
-                      disabled={importedLocked || lciNode}
+                      disabled={importedLocked || lciNode || (!port.isProduct && !eligible(port,"output"))}
                       ariaLabel={t("定义为产品", "Define as product")}
                       onCheckedChange={(nextChecked) => applyProductToggle("output", port.id, nextChecked)}
                     />
